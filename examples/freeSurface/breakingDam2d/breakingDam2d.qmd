@@ -2,10 +2,140 @@
 features: [multiComponent, multiPhase, transient, benchmark, primitives]
 ---
 
-### breakingDam2d
+### breakingDam2d {#sec-example-freeSurface-breakingDam2d}
 
-The `breakingDam2d` example is based on a physical experiment conducted by LaRocque *et al.* [@larocque:13].
-An enclosed box contains an area of fluid in the lower left corner.
-With the start of the simulation, the fluid spreads throughout the box, with a visible wave forming after the fluid reaches the right-hand side wall.
+This example simulates a two-dimensional dam break: a column of water collapses under gravity in a closed tank and spreads along the bottom wall. It demonstrates the free-surface lattice Boltzmann method of OpenLB, in which only the liquid is simulated and the interface to the gas is tracked with a volume-of-fluid like approach following @koerner:05 and @thurey:07. The example shows how to set up the free-surface fields.
 
-![Initial breaking dam setup of `breakingDam2d` with the fluid in grey.](/examples/freeSurface/breakingDam2d/doc/fig/breakingDam2dSetup.png){#fig-breaking2d-setup width="100%"}
+#### Governing equations
+
+The domain $\Omega \times \I \subseteq [0,L] \times [0,H] \times \R_{\geq 0}$ is considered, of which the liquid occupies the time-dependent part $\Omega_l(t) \subset \Omega$. In the liquid, the following governing equations hold with the velocity field $\vel \in \R^2$ and the pressure $p \in \R$ for the incompressible flow of a Newtonian fluid with kinematic viscosity $\nu \in \R_{> 0}$ and constant density $\rho \in \R_{> 0}$ under gravity $\mathbf{g}$,
+\begin{align}
+    \nabla \cdot \vel &= 0 \quad \text{in} \quad \Omega_l(t) \times \I, \\
+    \partial_t \vel + (\vel \cdot \nabla) \vel &= -\frac{1}{\rho} \nabla p + \nu \Delta \vel + \mathbf{g} \quad \text{in} \quad \Omega_l(t) \times \I.
+\end{align}
+
+**Free surface.** The gas is not simulated. It is a reservoir at constant pressure $p_G$ and acts on the liquid only through the free surface $\Gamma_{fs}(t)$, which moves with the liquid. There, the pressure of the liquid is set to the gas pressure corrected by the Laplace pressure, which depends on the surface tension $\sigma$ and the curvature $\kappa$ of the free surface.
+
+On the lattice, every cell carries a liquid mass $m$ and a fill level $\varepsilon = m / \rho$. Liquid cells have $\varepsilon = 1$, gas cells $\varepsilon = 0$, and a closed layer of interface cells with $0 < \varepsilon < 1$ separates them. The free surface evolves through the mass of the interface cells: an interface cell at $\mathbf{x}$ exchanges mass with each neighbour along the lattice link $\mathbf{c}_i$ by the difference of the populations streaming in and out,
+\begin{align}
+    \Delta m_i = \alpha_i \left( f_{\bar{i}}(\mathbf{x} + \mathbf{c}_i) - f_i(\mathbf{x}) \right),
+\end{align}
+with $\alpha_i = 1$ for a liquid neighbour, the mean fill level $\alpha_i = \tfrac{1}{2}\left(\varepsilon(\mathbf{x}) + \varepsilon(\mathbf{x} + \mathbf{c}_i)\right)$ for an interface neighbour, and $\alpha_i = 0$ for gas and walls. Liquid therefore moves only with the fluxes of the LBM. An interface cell that has filled ($m > (1 + \varepsilon_T)\,\rho$) becomes a liquid cell, one that has emptied ($m < -\varepsilon_T\,\rho$) a gas cell, with $\varepsilon_T$ = `TRANSITION`. Neighbouring cells are converted so that the interface layer stays closed, and the excess mass is distributed to the neighbouring interface cells.
+
+Gas cells carry no meaningful populations. The populations that would stream from a gas cell into an interface cell are reconstructed from the equilibrium at the gas density $\rho_G$, which corresponds to the pressure on the free surface,
+\begin{align}
+    f_{\bar{i}}(\mathbf{x}) = f_i^{\mathrm{eq}}(\rho_G, \vel) + f_{\bar{i}}^{\mathrm{eq}}(\rho_G, \vel) - f_i(\mathbf{x}),
+\end{align}
+where $\bar{i}$ denotes the direction opposite to $i$. The curvature $\kappa$ is estimated from the fill levels of the neighbouring cells. Details are given in @koerner:05 and @thurey:07.
+
+#### Boundary conditions
+
+The boundary $\partial \Omega = \Gamma_{\mathrm{no\text{-}slip}}$ consists of the four tank walls (@fig-breakingDam2d-domain), where the liquid sticks to the wall,
+\begin{align}
+    \vel = \mathbf{0} \quad \text{on} \quad \left(\Gamma_{\mathrm{no\text{-}slip}} \cap \partial \Omega_l(t)\right) \times \I.
+\end{align}
+In `prepareGeometry()`, the walls get the material number 2 and the interior the material number 1, which holds both liquid and gas. For the free-surface algorithm, the walls are solid cells with $\varepsilon = 1$, so they take no part in the mass exchange.
+
+The liquid is initially at rest in the rectangular column $\Omega_l(0) = (0,a) \times (0,h_0)$, $\vel = \mathbf{0}$ at $t = 0$. In `prepareLattice()`, the cells of material 1 are set to liquid ($\varepsilon = 1$) inside the column, to interface ($\varepsilon = 0.5$) along its free surface and to gas ($\varepsilon = 0$) elsewhere. The pressure is initialised uniformly at $p_G$, and the hydrostatic profile builds up during the first time steps. Since $\rho$ is constant, mass conservation means the liquid area stays constant, $|\Omega_l(t)| = |\Omega_l(0)|$.
+
+#### Domain
+
+The tank has the length $L = 7.31\,\mathrm{m}$ and the height $H = 0.42\,\mathrm{m}$ (@fig-breakingDam2d-domain), following @larocque:13. The water column in its lower left corner is $a = L/2 = 3.655\,\mathrm{m}$ wide and $h_0 = 0.6\,H = 0.252\,\mathrm{m}$ high. Gravity acts with $\mathbf{g} = (0, -9.81)^\top\,\mathrm{m/s^2}$.
+
+![Domain and initial state of `breakingDam2d`, with the material numbers (MN) assigned in `prepareGeometry()`. Not to scale.](/examples/freeSurface/breakingDam2d/doc/fig/breakingDam2dDomain.svg){#fig-breakingDam2d-domain width=80%}
+
+#### Discretization \& Descriptor
+
+In this example, the domain is discretized with a uniform grid with the lattice spacing $\Delta x = L / N = 14.62\,\mathrm{mm}$, where $N = 500$ is set by `RESOLUTION`.
+
+The LBM collision operator is the BGK operator with a single relaxation time ([Collision Operators](/content/02_core.qmd#collision-operators)), extended by the Smagorinsky subgrid model with $C_S = 0.2$ and a forcing term, used as `SmagorinskyForcedBGKdynamics`, together with the D2Q9 velocity set ([Lattice Structures](/content/01_introduction.qmd#sec-lattice-structures)).
+The walls are boundaries of the type `BounceBack` ([Define Boundary Method](/content/06_initial_boundary.qmd#sec-defineBoundaryMethod)).
+`FreeSurface2DSetup` adds the free-surface algorithm (mass exchange, reconstruction of the populations at the interface, conversion of interface cells) after every collision and streaming step.
+Gravity enters through the field `FORCE`, the surface tension through the lattice parameter `SURFACE_TENSION_PARAMETER`; both are converted to lattice units in `prepareLattice()`.
+
+The parameters are set in `main()` and given in @tbl-breakingDam2d-params.
+The unit converter `UnitConverterFromResolutionAndRelaxationTime` derives the time step $\Delta t = (\tau - 1/2)\,\Delta x^2 / (3 \nu) = 7.12 \cdot 10^{-4}\,\mathrm{s}$ from the resolution, the lattice relaxation time and the viscosity, so the $30\,\mathrm{s}$ take $42\,106$ time steps.
+For a fixed $\tau$, $\Delta t$ is inversely proportional to $\nu$; the viscosity, a hundred times that of water, therefore keeps the time step and the lattice velocities small.
+
+| Parameter | Symbol | Value | Description |
+|---|---|---|---|
+| `DOMAIN_EXTENT` | $L,\ H$ | $7.31\,\mathrm{m},\ 0.42\,\mathrm{m}$ | length and height of the tank |
+| `RESOLUTION` | $N$ | $500$ | cells per tank length $L$ |
+| `LATTICE_RELAXATION_TIME` | $\tau$ | $0.501$ | lattice relaxation time |
+| `PHYS_CHAR_VELOCITY` | $U$ | $0.1\,\mathrm{m/s}$ | characteristic velocity of the unit converter |
+| `PHYS_CHAR_VISCOSITY` | $\nu$ | $10^{-4}\,\mathrm{m^2/s}$ | kinematic viscosity |
+| `PHYS_CHAR_DENSITY` | $\rho$ | $10^{3}\,\mathrm{kg/m^3}$ | density of the liquid |
+| `GRAVITY` | $\mathbf{g}$ | $(0, -9.81)\,\mathrm{m/s^2}$ | gravitational acceleration |
+| `MAX_PHYS_T` | $T$ | $30\,\mathrm{s}$ | simulated time |
+| `FreeSurface::SURFACE_TENSION_PARAMETER` | $\sigma$ | $0.05\,\mathrm{N/m}$ | surface tension |
+| `FreeSurface::HAS_SURFACE_TENSION` | | `true` | surface tension switched on |
+| `FreeSurface::DROP_ISOLATED_CELLS` | | `true` | remove interface cells without interface neighbours |
+| `FreeSurface::TRANSITION` | | $10^{-3}$ | threshold for the conversion of interface cells |
+| `FreeSurface::LONELY_THRESHOLD` | | $1$ | threshold for interface cells without liquid or gas neighbours |
+
+: Parameters of `breakingDam2d`, set in `main()`. {#tbl-breakingDam2d-params}
+
+::: {#lst-breakingDam2d-descriptor}
+```{.cpp}
+using MyCase = Case<
+  NavierStokes, Lattice<double, descriptors::D2Q9<descriptors::FORCE,
+  FreeSurface::MASS,
+  FreeSurface::EPSILON,
+  FreeSurface::CELL_TYPE,
+  FreeSurface::CELL_FLAGS,
+  FreeSurface::TEMP_MASS_EXCHANGE,
+  FreeSurface::PREVIOUS_VELOCITY>>
+>;
+```
+Descriptor definition for the `breakingDam2d` example.
+:::
+
+#### Results
+
+Every $0.07\,\mathrm{s}$, the velocity and the pressure in physical units, the fill level $\varepsilon$, the cell type and the mass are written (@fig-breakingDam2d-velocity). The column collapses and the front runs along the dry bottom until it reaches the right wall at $t \approx 2.9\,\mathrm{s}$. The water then runs up the wall, is reflected and sloshes back and forth until the end of the simulation.
+
+::: {.content-visible when-format="html"}
+![Magnitude of the physical velocity in the liquid ($\varepsilon \geq 0.5$) of `breakingDam2d` for $0 \leq t \leq 12\,\mathrm{s}$, drawn to scale.](/examples/freeSurface/breakingDam2d/doc/fig/breakingDam2d_velocity.gif){#fig-breakingDam2d-velocity width=100%}
+:::
+
+::: {.content-visible when-format="pdf"}
+![Magnitude of the physical velocity in the liquid ($\varepsilon \geq 0.5$) of `breakingDam2d` at $t = 2.9\,\mathrm{s}$, when the front reaches the right wall, drawn to scale.](/examples/freeSurface/breakingDam2d/doc/fig/breakingDam2d_velocity.png){#fig-breakingDam2d-velocity width=100%}
+:::
+
+#### Verification
+
+For an inviscid fluid on a frictionless, dry bed with the slope $S_0$, the shallow-water equations give the water depth after the instantaneous opening of the dam [@larocque:13],
+\begin{align}
+    d(\xi,t) = \frac{h_0}{9}\left(2 + \frac{S_0}{2}\sqrt{\frac{g}{h_0}}\,t - \frac{\xi}{t\sqrt{g h_0}}\right)^2 \quad \text{for} \quad -1 \leq \frac{\xi}{t\sqrt{g h_0}} \leq 2 + \frac{S_0}{2}\sqrt{\frac{g}{h_0}}\,t,
+\end{align}
+where $\xi = x - a$ is the distance from the initial dam face. Upstream of this range the depth is $h_0$, downstream the bed is dry. For the horizontal tank, $S_0 = 0$, this is the solution of @ritter:92, whose front moves with $2\sqrt{g h_0} = 3.14\,\mathrm{m/s}$. It holds for $\sqrt{h_0/g} = 0.16\,\mathrm{s} \ll t$, when the pressure near the dam face has become hydrostatic, until its front reaches the right wall at $t = (L - a)/(2\sqrt{g h_0}) = 1.16\,\mathrm{s}$. The simulated depth $d_h$ at each $x$ is the sum of $\varepsilon\,\Delta x$ over the cells above the bottom.
+
+@fig-breakingDam2d-depth compares the depth $d_h$ with $d$ at $t = 0.5\,\mathrm{s}$ and $t = 1\,\mathrm{s}$. The profiles follow $d$ across the wave, lie slightly above it upstream of the dam face and end in a blunt front that lags behind the thin tip of $d$. The water volume, computed from $\varepsilon$, stays within $-1.8\,\%$ and $+0.8\,\%$ of its initial value.
+
+::: {#fig-breakingDam2d-depth layout-ncol="2"}
+![$t = 0.5\,\mathrm{s}$](/examples/freeSurface/breakingDam2d/doc/fig/breakingDam2d_depth_t0.5.svg)
+
+![$t = 1\,\mathrm{s}$](/examples/freeSurface/breakingDam2d/doc/fig/breakingDam2d_depth_t1.0.svg)
+
+Water depth $d_h$ of `breakingDam2d` for $N = 500, 1000, 2000$, compared with the analytical solution $d$.
+:::
+
+To see how the result depends on the grid, the example is run with $N = 500$, $1000$ and $2000$. @tbl-breakingDam2d-convergence gives the relative error $e = \|d_h - d\|_{L^2} / \|d\|_{L^2}$ of the depth over the wave and the front position $x_f$, the largest $x$ with $\varepsilon > 0.5$ in the first cell row above the bottom, at $t = 1\,\mathrm{s}$. The analytical front is then at $6.80\,\mathrm{m}$. With each refinement the error decreases and the front moves closer to the analytical one. The error does not vanish, because the simulation includes the viscosity and the no-slip bottom, which the analytical solution neglects.
+
+| $N$ | $\Delta x$ | $e$ | $x_f$ |
+|---|---|---|---|
+| $500$ | $14.6\,\mathrm{mm}$ | $12.1\,\%$ | $5.06\,\mathrm{m}$ |
+| $1000$ | $7.3\,\mathrm{mm}$ | $8.7\,\%$ | $5.26\,\mathrm{m}$ |
+| $2000$ | $3.7\,\mathrm{mm}$ | $7.0\,\%$ | $5.42\,\mathrm{m}$ |
+
+: Error of the depth and front position of `breakingDam2d` at $t = 1\,\mathrm{s}$. {#tbl-breakingDam2d-convergence}
+
+#### Files
+
+```
+breakingDam2d/
+├── breakingDam2d.cpp   all steps of the case: parameters, mesh, geometry, lattice with free-surface setup, time loop and output
+└── Makefile
+```
+
+The results are written to `tmp/` in the directory the example is run from: `vtkData/breakingDam2d.pvd` opens all time steps in ParaView, where the contour $\varepsilon = 0.5$ of the field `epsilon` shows the free surface.
