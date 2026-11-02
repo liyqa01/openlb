@@ -319,6 +319,17 @@ public:
   {
     _parameters = &block.template getData<OperatorParameters<DYNAMICS>>().parameters;
     _mask = &block.template getData<DynamicsMask<DYNAMICS>>();
+    if constexpr (std::is_floating_point_v<T>
+                  && requires { typename DYNAMICS::CollisionO::template ParameterValidation<T>; }) {
+      using Validator=typename DYNAMICS::CollisionO::template ParameterValidation<T>;
+      // Both pointees belong to block data, not to this operator. Re-setup
+      // replaces the same Dynamics callback instead of retaining a stale one.
+      block.addParameterValidator(typeid(DYNAMICS),
+        [parameters=_parameters,mask=_mask,validate=Validator{}]() mutable {
+          if (mask->weight()>0) validate(*parameters);
+        },
+        [mask=_mask]() {return mask->weight()>0;});
+    }
     if constexpr (dynamics::has_parametrized_momenta_v<DYNAMICS>) {
       _dynamics->setMomentaParameters(_parameters);
     }

@@ -164,6 +164,9 @@ public:
    * tests that deliberately shape a selective halo).
    **/
   void setProcessingContext(ProcessingContext context, bool communicate=true);
+
+  /// Check registered host-side operator parameter sets before use.
+  void validateParameters();
   /// Set processing context of FIELD_TYPE in block lattices
   /**
    * Used to sync data between device and host
