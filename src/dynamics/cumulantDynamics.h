@@ -84,7 +84,7 @@ template <> struct DynamicsSelection<Legacy> {
 } // namespace cumulant
 
 /**
- * D3Q27 cumulant collision shared by K15, K17 and K17L.
+ * D3Q27 cumulant collision shared by K15, K17, K17L, KF3 and KF3L.
  * Based on Geier et al. (2015, 2017, 2021) and module_collision.f90.
  * The fourth template argument selects the verified model (default K15).
  * LegacyCUMdynamics explicitly replays the pre-extension numerical behavior.
@@ -139,4 +139,5 @@ using ForcedCUMWithBulkDynamics = dynamics::Tuple<
 >;
 
 }
+#include "cumulantPostProcessor3D.h"
 #endif

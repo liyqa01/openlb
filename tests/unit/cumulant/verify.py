@@ -11,7 +11,7 @@ from pathlib import Path
 import reference as ref
 
 V=[(x,y,z) for z in (-1,0,1) for y in (-1,0,1) for x in (-1,0,1)]
-MODELS=('K15','K17','K17L','K17GR')
+MODELS=('K15','K17','K17L','KF3','KF3L','K17GR','KF3GR')
 def pack(rows):return '\n'.join(' '.join(format(float(v),'.17g') for v in row) for row in rows)+'\n'
 def main():
     p=argparse.ArgumentParser();p.add_argument('--binary-dir',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
@@ -34,7 +34,7 @@ def main():
     for configuration in ('debug','optimized'):
         binary=a.binary_dir/f'gr_probe_{configuration}';rng=random.Random(20261031)
         assert subprocess.check_output([str(binary),'validation'],text=True).strip()=='4';counts['GR_host_invalid_and_cache']=counts.get('GR_host_invalid_and_cache',0)+4
-        for model in ('K17GR',):
+        for model in ('K17GR','KF3GR'):
             for w,cw,rho,value in itertools.product((.001,.03,.172), (0.,.1,13.),(.8,1.,1.2),(0.,1e-20,1e-10,.001)):
                 got=invoke(binary,model,[[1.96,1,cw],[.01]*3,[value,w,rho]],'rate')[0]
                 with localcontext() as ctx:
@@ -70,7 +70,7 @@ def main():
                             mapping=lambda v:tuple(signs[d]*v[perm[d]] for d in range(3))
                             ff={mapping(v):x for v,x in f.items()};g=[signs[d]*force[perm[d]] for d in range(3)];h=[H[perm[d]] for d in range(3)]
                             changed=collide(ff,g,h);check('GR_48_symmetry_'+configuration,[changed[mapping(v)] for v in V],[actual[v] for v in V])
-        for model in ('K15','K17','K17L'):
+        for model in MODELS[:5]:
             if not a.before_probes:continue
             for trial in range(8):
                 f=ref.equilibrium(1.01,(.03,-.02,.01));f={v:x*rng.uniform(.9,1.1) for v,x in f.items()}

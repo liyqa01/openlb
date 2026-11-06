@@ -50,9 +50,9 @@ Options parse(int argc, char** argv) {
     o.lambda[j]=number(key.c_str(),number("--lambda",.01));
   }
   o.gr=number("--gr-coefficient",1/(10*std::sqrt(T(3))*o.nu));
-  if (o.model=="K17L") {
+  if (o.model=="K17L" || o.model=="KF3L") {
     if (cli.contains("--regularization") && o.regularization!="soft")
-      throw std::invalid_argument("K17L already select soft regularization");
+      throw std::invalid_argument("K17L/KF3L already select soft regularization");
     o.regularization="soft";o.model.pop_back();
   }
   if (o.model=="K15" && o.regularization!="none")
@@ -67,7 +67,10 @@ Options parse(int argc, char** argv) {
 template <typename MODEL>
 void simulate(const Options& o) {
   using namespace olb;
-  using D = descriptors::D3Q27<descriptors::tag::CUM>;
+  using Local = descriptors::D3Q27<descriptors::tag::CUM>;
+  using Nonlocal = descriptors::D3Q27<descriptors::tag::CUM,
+    cumulant::ADVECTION_FLUX,cumulant::ADVECTION_CORRECTION,cumulant::FD_DOMAIN>;
+  using D = std::conditional_t<MODEL::advectionCorrection,Nonlocal,Local>;
   using DY = CUMWithBulkDynamics<T,D,momenta::BulkTuple,MODEL>;
   const T omega=1/(.5+3*o.nu), pi=std::acos(T(-1));
   cumulant::validateParameters<MODEL,D>(omega,o.bulk,{o.lambda[0],o.lambda[1],o.lambda[2]},o.gr);
@@ -102,6 +105,8 @@ void simulate(const Options& o) {
       block.get(p).iniEquilibrium(T(1),u);
     });
   }
+  if constexpr (MODEL::advectionCorrection)
+    cumulant::installAdvectionCorrection<DY>(lattice,geometry,{1});
   lattice.initialize();
   std::ofstream file;
   if (singleton::mpi().getRank()==0 && !o.output.empty()) {
@@ -119,6 +124,11 @@ void simulate(const Options& o) {
         const auto r=geometry.getBlockGeometry(b).getPhysR(p);
         sums[0]+=rho;for(int d=0;d<3;++d)sums[d+1]+=rho*u[d];
         sums[4]+=.5*util::normSqr<T,3>(u);sums[5]+=u[1]*std::sin(2*pi*r[0]/o.n);sums[6]+=u[1]*std::cos(2*pi*r[0]/o.n);
+        if constexpr (MODEL::advectionCorrection) {
+          const auto h=cell.template getField<cumulant::ADVECTION_CORRECTION>();
+          T norm=0;for(int d=0;d<3;++d)norm+=h[d]*h[d];
+          sums[7]+=norm;maxH=std::max(maxH,std::sqrt(norm));
+        }
         for(int q=0;q<27;++q)if (!std::isfinite(cell[q]))sums[8]+=1;
       });
     }
@@ -153,7 +163,7 @@ int main(int argc,char** argv) {
   try {
     if (olb::CLIreader(argc,argv).contains("--help")) {
       if (olb::singleton::mpi().getRank()==0)
-        std::cout<<"cumulant3d --model K15|K17|K17L --regularization none|soft|gr\n"
+        std::cout<<"cumulant3d --model K15|K17|K17L|KF3|KF3L --regularization none|soft|gr\n"
           <<"  --flow shear|tgv|rest|uniform --n 16 --steps 40 --blocks 1\n"
           <<"  --nu .02 --bulk 1 --lambda .01 [--lambda3 L --lambda4 L --lambda5 L]\n"
           <<"  [--gr-coefficient C] [--output new.csv] [--dump-prefix new_path]\n";
@@ -165,6 +175,9 @@ int main(int argc,char** argv) {
     else if (o.model=="K17" && o.regularization=="none")simulate<K17>(o);
     else if (o.model=="K17" && o.regularization=="soft")simulate<K17L>(o);
     else if (o.model=="K17" && o.regularization=="gr")simulate<K17GR>(o);
+    else if (o.model=="KF3" && o.regularization=="none")simulate<KF3>(o);
+    else if (o.model=="KF3" && o.regularization=="soft")simulate<KF3L>(o);
+    else if (o.model=="KF3" && o.regularization=="gr")simulate<KF3GR>(o);
     else throw std::invalid_argument("Unknown model/regularization combination");
   } catch(const std::exception& e) {
     std::cerr<<"cumulant3d: "<<e.what()<<'\n';olb::singleton::exit(2);

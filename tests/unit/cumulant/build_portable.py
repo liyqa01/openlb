@@ -39,7 +39,7 @@ def main():
     objects=support(a.root,a.output,a.mpi,overlays);commands=[]
     if a.target in ('models','all'):
         for opt,label in [('-O0','debug'),('-O3','optimized')]:
-            for model in ('K15','K17','K17L'):
+            for model in ('K15','K17','K17L','KF3','KF3L'):
                 commands.append(binary(HERE/'probe.cpp',a.output/f'probe_{model}_{label}',a.root,objects,opt,a.mpi,overlays,['-DCUM_MODEL='+model]))
             commands.append(binary(HERE/'gr_probe.cpp',a.output/f'gr_probe_{label}',a.root,objects,opt,a.mpi,overlays))
         commands.append(binary(HERE/'legacy_probe.cpp',a.output/'legacy_probe',a.root,objects,mpi=a.mpi,overlays=overlays))

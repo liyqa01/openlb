@@ -8,7 +8,7 @@ sys.dont_write_bytecode=True
 HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[2]
 from build_portable import flags
 CORE_FLAGS=flags(ROOT)
-MODELS=('K15','K17','K17L')
+MODELS=('K15','K17','K17L','KF3','KF3L')
 
 def build(config,out):
     folder=out/config;folder.mkdir(parents=True,exist_ok=True)

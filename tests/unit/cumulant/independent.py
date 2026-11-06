@@ -9,7 +9,7 @@ BINARY_DIR=HERE/'build'
 import reference as ref
 CANON=[(x,y,z) for z in (-1,0,1) for y in (-1,0,1) for x in (-1,0,1)]
 EXP=[(x,y,z) for z in range(3) for y in range(3) for x in range(3)]
-MODELS=('K15','K17','K17L')
+MODELS=('K15','K17','K17L','KF3','KF3L')
 
 def pack(*rows):return '\n'.join(' '.join(format(float(v),'.17g') for v in r) for r in rows)+'\n'
 def invoke(binary,operation,*rows):

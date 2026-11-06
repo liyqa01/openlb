@@ -11,7 +11,7 @@ def main():
         'K15_soft':(False,'using X=olb::cumulant::WithRegularization<olb::cumulant::K15,olb::cumulant::regularization::Soft>; static_assert(sizeof(X)>0);'),
         'unknown_policy':(False,'struct Unknown{}; using X=olb::cumulant::WithRegularization<olb::cumulant::K17,Unknown>; static_assert(sizeof(X)>0);'),
         'K17_soft':(True,'using X=olb::cumulant::WithRegularization<olb::cumulant::K17,olb::cumulant::regularization::Soft>; static_assert(X::limited);'),
-        'K17_GR':(True,'using X=olb::cumulant::WithRegularization<olb::cumulant::K17,olb::cumulant::regularization::GR>; static_assert(olb::cumulant::usesGR<X>);'),
+        'KF3_GR':(True,'using X=olb::cumulant::WithRegularization<olb::cumulant::KF3,olb::cumulant::regularization::GR>; static_assert(X::advectionCorrection);'),
     }
     records=[]
     for name,(expected,body) in fixtures.items():

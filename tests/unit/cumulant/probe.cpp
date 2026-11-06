@@ -15,7 +15,8 @@
 
 using T = double;
 using Model = olb::cumulant::CUM_MODEL;
-using D = olb::descriptors::D3Q27<olb::descriptors::FORCE,olb::descriptors::tag::CUM>;
+using D = olb::descriptors::D3Q27<olb::descriptors::FORCE,olb::descriptors::tag::CUM,
+    olb::cumulant::ADVECTION_FLUX,olb::cumulant::ADVECTION_CORRECTION,olb::cumulant::FD_DOMAIN>;
 using Kernel = olb::cum<D>;
 using Cell = olb::CellD<T,D>;
 using Tensor = Kernel::Tensor<T>;
@@ -97,6 +98,25 @@ void shearWave() {
   std::array<T,3> start=initial;
   constexpr int skip=50;
   for(int step=1;step<=steps;++step) {
+    if constexpr(Model::advectionCorrection) {
+      // Same-time preparation, then periodic differences; never update q in place
+      // during collision. SuperLattice coverage is in integration.cpp.
+      for(auto& cell:cells) {
+        T rho,u[3],flux[3];
+        typename Dynamics::MomentaF().computeRhoU(cell,rho,u);
+        Kernel::computeAdvectionFlux(cell,rho,u,omega,T(1),flux);
+        cell.template setField<olb::cumulant::ADVECTION_FLUX>({flux[0],flux[1],flux[2]});
+      }
+      for(int z=0;z<nz;++z) for(int y=0;y<ny;++y) for(int x=0;x<nx;++x) {
+        auto flux=[&](int xx,int yy,int zz,int d) {
+          return cells[index((xx+nx)%nx,(yy+ny)%ny,(zz+nz)%nz)].template getField<olb::cumulant::ADVECTION_FLUX>()[d];
+        };
+        cells[index(x,y,z)].template setField<olb::cumulant::ADVECTION_CORRECTION>({
+          (flux(x+1,y,z,0)-flux(x-1,y,z,0))/2,
+          (flux(x,y+1,z,1)-flux(x,y-1,z,1))/2,
+          (flux(x,y,z+1,2)-flux(x,y,z-1,2))/2});
+      }
+    }
     for(auto& cell:cells) dynamics.collide(cell,params);
     for(int z=0;z<nz;++z) for(int y=0;y<ny;++y) for(int x=0;x<nx;++x) {
       for(int q=0;q<27;++q) {
@@ -126,6 +146,7 @@ int main(int argc,char** argv) {
     std::cin>>w1>>w2;for(auto& v:lambda)std::cin>>v;
     Cell cell;T fEq[27];
     cell.setField<olb::descriptors::FORCE>({0,0,0});
+    cell.setField<olb::cumulant::ADVECTION_CORRECTION>({0,0,0});
     typename Dynamics::EquilibriumF().compute(cell,rho,u,fEq);
     for(int q=0;q<27;++q)cell[q]=fEq[q];
     printCell(cell);
@@ -159,7 +180,7 @@ int main(int argc,char** argv) {
     if(operation=="corrected_relax") for(auto& value:h) std::cin>>value;
     olb::cumulant::Coefficients<T> p;
     if constexpr(Model::optimizedDiffusion) p=Kernel::parameterizationDiffusion(w1,w2);
-    Kernel::collisionCumulant<Model>(rho,u,w1,w2,p,lambda,K,C);
+    Kernel::collisionCumulant<Model>(rho,u,w1,w2,p,lambda,K,C,h);
     printTensor(C);
   } else if(operation=="collide" || operation=="force" || operation=="default"
             || operation=="corrected_collide" || operation=="corrected_force") {
@@ -168,6 +189,11 @@ int main(int argc,char** argv) {
     for(auto& value:lambda) std::cin>>value;
     for(auto& value:g) std::cin>>value;
     Cell cell;readCell(cell);
+    if constexpr(Model::advectionCorrection) {
+      T h[3]={0,0,0};
+      if(operation=="corrected_collide" || operation=="corrected_force") for(auto& value:h) std::cin>>value;
+      cell.template setField<olb::cumulant::ADVECTION_CORRECTION>({h[0],h[1],h[2]});
+    }
     cell.setField<olb::descriptors::FORCE>({g[0],g[1],g[2]});
     olb::CellStatistic<T> statistic;
     if(operation=="force" || operation=="corrected_force") {
@@ -187,7 +213,7 @@ int main(int argc,char** argv) {
     printCell(cell);
     std::cout<<statistic.rho<<'\n'<<statistic.uSqr<<'\n';
   } else if(operation=="compatibility") {
-    // Existing descriptors require no extra fields.
+    // Existing descriptors do not need any of the KF3 fields.
     using LegacyD=olb::descriptors::D3Q27<olb::descriptors::tag::CUM>;
     using LegacyDynamics=olb::CUMdynamics<T,LegacyD>;
     olb::CellD<T,LegacyD> legacyCell;

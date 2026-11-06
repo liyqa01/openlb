@@ -4,7 +4,7 @@
 import argparse,csv,json,math,os,subprocess
 from pathlib import Path
 
-MODELS=[('K15','none'),('K17','none'),('K17L','soft'),('K17','gr')]
+MODELS=[('K15','none'),('K17','none'),('K17L','soft'),('KF3','none'),('KF3L','soft'),('K17','gr'),('KF3','gr')]
 ENV={**os.environ,'OMP_NUM_THREADS':'1'}
 def records(file):
     with file.open() as f:return list(csv.DictReader(f))

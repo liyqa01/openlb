@@ -39,6 +39,12 @@ namespace olb {
 namespace cumulant {
 template <typename T, typename MODEL, bool CONFIGURABLE_BULK>
 class ParameterValidator;
+/// Non-streaming, lattice-unit fields used only by KF3/KF3L.
+struct ADVECTION_FLUX : descriptors::FIELD_BASE<3> { }; // (u Dxu,v Dyv,w Dzw)
+struct ADVECTION_CORRECTION : descriptors::FIELD_BASE<3> { }; // diagonal divergence
+// 0: unavailable, 1: fluid, 2: explicitly identified stationary halfway wall.
+struct FD_DOMAIN : descriptors::FIELD_BASE<1> { };
+
 template <typename V>
 struct Coefficients {
   V omega3 = V(1), omega4 = V(1), omega5 = V(1);
@@ -280,6 +286,47 @@ struct cum {
     grad[5] = - V(3) * omega1 / rho * C[0][1][1];
   }
 
+  /// Restrict the same conditioned tensor transform to 000, 200, 020 and 002.
+  /// Operation order of every retained entry equals forwardFunctionToMoment.
+  /// Other entries of K are deliberately unspecified and are never read by q.
+  template <typename CELL, typename U, typename V=typename CELL::value_t>
+  static void forwardDiagonalMoments(CELL& cell, const U& u, Tensor<V>& K) any_platform {
+    Tensor<V> f;
+    V z0[3][3],z2[3][3],y0[3],y2[3],yz2[3];
+    const V w[3]={V(1)/V(6),V(2)/V(3),V(1)/V(6)};
+    for (int q=0; q<27; ++q) {
+      f[descriptors::c<DESCRIPTOR>(q,0)+1][descriptors::c<DESCRIPTOR>(q,1)+1]
+       [descriptors::c<DESCRIPTOR>(q,2)+1]=cell[q];
+    }
+    for (int i=0; i<3; ++i) {
+      for (int j=0; j<3; ++j) {
+        z0[i][j]=(f[i][j][2]+f[i][j][0])+f[i][j][1];
+        z2[i][j]=(f[i][j][2]+f[i][j][0])-V(2)*u[2]*(f[i][j][2]-f[i][j][0])
+          +u[2]*u[2]*(z0[i][j]+w[i]*w[j]);
+      }
+      y0[i]=(z0[i][2]+z0[i][0])+z0[i][1];
+      y2[i]=(z0[i][2]+z0[i][0])-V(2)*u[1]*(z0[i][2]-z0[i][0])
+        +u[1]*u[1]*(y0[i]+w[i]);
+      yz2[i]=(z2[i][2]+z2[i][0])+z2[i][1];
+    }
+    K[0][0][0]=(y0[2]+y0[0])+y0[1];
+    K[2][0][0]=(y0[2]+y0[0])-V(2)*u[0]*(y0[2]-y0[0])
+      +u[0]*u[0]*(K[0][0][0]+V(1));
+    K[0][2][0]=(y2[2]+y2[0])+y2[1];
+    K[0][0][2]=(yz2[2]+yz2[0])+yz2[1];
+  }
+
+  template <typename CELL, typename U, typename V=typename CELL::value_t>
+  static void computeAdvectionFlux(CELL& cell, V rho, const U& u,
+                                   V omega1, V omega2, V (&flux)[3]) any_platform {
+    Tensor<V> K;
+    forwardDiagonalMoments(cell,u,K);
+    V grad[3];
+    // Second cumulants equal second central moments in this representation.
+    computeDiagonalGradients(rho,omega1,omega2,K,K,grad);
+    for (int d=0; d<3; ++d) flux[d]=u[d]*grad[d];
+  }
+
   /// Explicit third-order rate policy. New policies currently target CPU scalar storage.
   template <typename MODEL, typename V>
   static V thirdOrderRate(V value, V rate, V rho, V limit, V gr=V(0)) any_platform {
@@ -329,7 +376,8 @@ struct cum {
   template <typename MODEL, typename V, typename U>
   static void collisionCumulant(V rho, const U& u, V omega1, V omega2,
                                const cumulant::Coefficients<V>& coeff, const V (&limiter)[3],
-                               const Tensor<V>& K, Tensor<V>& C, V gr=V(0)) any_platform {
+                               const Tensor<V>& K, Tensor<V>& C,
+                               const V* advection=nullptr, V gr=V(0)) any_platform {
     V grad[6], a1, a2, a3;
     computeVelocityGradients(rho,omega1,omega2,K,C,grad);
     C[1][1][0] = ( V(1) - omega1 ) * C[1][1][0];
@@ -341,6 +389,15 @@ struct cum {
     a1 = a1 - V(3) * rho * ( V(1) - V(0.5) * omega1 ) * ( u[0] * u[0] * grad[0] - u[1] * u[1] * grad[1]                     );
     a2 = a2 - V(3) * rho * ( V(1) - V(0.5) * omega1 ) * ( u[0] * u[0] * grad[0]                     - u[2] * u[2] * grad[2] );
     a3 = a3 - V(3) * rho * ( V(1) - V(0.5) * omega2 ) * ( u[0] * u[0] * grad[0] + u[1] * u[1] * grad[1] + u[2] * u[2] * grad[2] );
+    if constexpr (MODEL::advectionCorrection) {
+      // Geier et al. (2021), A.43--A.45. H is evaluated at this same time level.
+      const V sigma=(V(2)-omega1)/(V(2)*omega1);
+      const V shear=rho*omega1*(V(2)*sigma*sigma-V(1)/V(6));
+      const V bulk=rho*(V(6)-V(3)*(omega1+omega2)+omega1*omega2)/(V(3)*omega1);
+      a1 += shear*(advection[0]-advection[1]);
+      a2 += shear*(advection[0]-advection[2]);
+      a3 += bulk*(advection[0]+advection[1]+advection[2]);
+    }
     C[2][0][0] = ( a1 + a2 + a3 ) / V(3);
     C[0][2][0] = C[2][0][0] - a1;
     C[0][0][2] = C[2][0][0] - a2;
@@ -383,7 +440,13 @@ struct cum {
     forwardMomentToCumulant(rho-V(1),rho,K,C);
     cumulant::Coefficients<V> coeff;
     if constexpr (MODEL::optimizedDiffusion) coeff=parameterizationDiffusion(omega1,omega2);
-    collisionCumulant<MODEL>(rho,u,omega1,omega2,coeff,limiter,K,C,gr);
+    if constexpr (MODEL::advectionCorrection) {
+      const auto field=cell.template getField<cumulant::ADVECTION_CORRECTION>();
+      const V advection[3]={field[0],field[1],field[2]};
+      collisionCumulant<MODEL>(rho,u,omega1,omega2,coeff,limiter,K,C,advection,gr);
+    } else {
+      collisionCumulant<MODEL>(rho,u,omega1,omega2,coeff,limiter,K,C,static_cast<const V*>(nullptr),gr);
+    }
     backwardCumulantToMoment(rho-V(1),rho,K,C);
     // Force-centered momenta supply u=j/rho+g/2. No additional Guo forcing.
     K[1][0][0]=-K[1][0][0]; K[0][1][0]=-K[0][1][0]; K[0][0][1]=-K[0][0][1];
@@ -417,7 +480,7 @@ struct CUM_BULK_OMEGA : public descriptors::FIELD_BASE<1> {
   static constexpr auto isValid(FieldD<T,DESCRIPTOR,FIELD> value) { return value[0]>T(0) && value[0]<T(2); }
 };
 
-/// Positive lambda3, lambda4, lambda5; required by K17L.
+/// Positive lambda3, lambda4, lambda5; required by K17L and KF3L.
 struct CUM_LIMITER : public descriptors::FIELD_BASE<3> {
   static constexpr bool isCumulantParameter = true;
   template <typename T, typename DESCRIPTOR, typename FIELD>

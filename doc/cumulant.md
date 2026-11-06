@@ -39,17 +39,20 @@ select the model explicitly, initialize through its equilibrium, and reassess
 the initial transient. K15 also includes the published velocity-dependent
 viscosity correction; it is not an alias for the historical OpenLB operator.
 
-| Model | Third-order rates | A/B | Regularization |
-|---|---|---|---|
-| K15 | 1 | no | none |
-| K17 | optimized Hénon | yes | none |
-| K17L | optimized Hénon | yes | soft |
-| K17GR | optimized Hénon | yes | raw GR |
+| Model | Third-order base rates | A/B correction | Soft limiter | Nonlocal H |
+|---|---|---|---|---|
+| K15 | 1 | no | no | no |
+| K17 | optimized Hénon parametrization | yes | no | no |
+| K17L | as K17 | yes | yes | no |
+| KF3 | as K17 | yes | no | yes |
+| KF3L | as K17 | yes | yes | yes |
+| K17GR / KF3GR | as K17 | yes | GR instead | KF3GR only |
 
-K17L/K17GR compose K17 with regularization::Soft/GR respectively.
-Unsupported base/policy combinations fail at compile time. K15 fixes the
-third-order rates to one and has no regularization parameter. KF3 and its
-neighbor-dependent correction are supplied by dependent MR 2.
+`K17L` is an alias for `WithRegularization<K17,regularization::Soft>`, and
+`K17GR` for `WithRegularization<K17,regularization::GR>`. The same composition is
+available for KF3. Unsupported base/policy combinations fail at compile time;
+in particular K15 fixes third-order rates to one and has no limiter option.
+Policies are compile-time choices with no per-cell model-selection branch.
 
 ## Parameters
 
@@ -128,7 +131,7 @@ omega_eff = omega * (1 + C_omega * abs(C))
 C_omega = Re_Delta/(10*Ma)
 ```
 
-Set `collision::CUM_GR_COEFFICIENT` explicitly on K17GR. A zero coefficient
+Set `collision::CUM_GR_COEFFICIENT` explicitly on K17GR/KF3GR. A zero coefficient
 leaves rates unchanged; finite nonnegative values are accepted. When the same
 representative lattice velocity defines `Re_Delta=U/nu` and `Ma=sqrt(3)*U`,
 `C_omega = 1/(10*sqrt(3)*nu)`. This cancellation is useful in zero-mean periodic
@@ -144,6 +147,62 @@ treated through its magnitude. GR multiplicative regularization is distinct from
 the authors' dynamic SGS model. No GR-to-soft slope-matched research variant is
 part of this API.
 
+## KF3 neighborhood and MPI requirements
+
+Use these descriptor fields only for a KF3-family Dynamics:
+
+```cpp
+using D = olb::descriptors::D3Q27<olb::descriptors::tag::CUM,
+  olb::cumulant::ADVECTION_FLUX,
+  olb::cumulant::ADVECTION_CORRECTION,
+  olb::cumulant::FD_DOMAIN>;
+using DY = olb::CUMWithBulkDynamics<double,D,olb::momenta::BulkTuple,olb::cumulant::KF3GR>;
+// Construct the standard SuperLattice/SuperGeometry with overlap >= 2.
+// Define DY on material 1 and initialize its parameters and populations.
+olb::cumulant::installAdvectionCorrection<DY>(lattice,geometry,{1},{2});
+lattice.initialize();
+lattice.collideAndStream();
+```
+
+The optional material-2 list must identify **stationary halfway no-slip walls**,
+not generic solids. Installation is once per lattice, with one selected KF3
+Dynamics on all marked fluid cells and a static geometry. `FD_DOMAIN` is owned by
+the installed stage, not an application input. Duplicate installation is rejected
+collectively before an additional task is registered.
+
+At every PreCollide stage, all blocks first compute q=(u Dxu,v Dyv,w Dzw) from the
+same pre-collision populations, using diagonal gradients from second cumulants.
+Then q halos are exchanged (overlap two), all H=(Dx qx,Dy qy,Dz qz) are evaluated,
+and only then does collision/streaming modify the populations. The geometry mask
+is exchanged once. H stays local and is not unnecessarily communicated. The
+fields occupy seven scalar values per allocated cell; local K15/K17 models need
+neither these fields nor the extra pass/communication.
+
+Installation exchanges only the geometry mask and prepares communication
+requests. Topology validation reads the mask, not q/H. CPU fields start at zero;
+their contents are not physical q/H until the first preparation. No setup-time
+q exchange or H evaluation is needed. The first real PreCollide regenerates
+q/H from the current populations, including after a matching checkpoint restore.
+Install on a fresh lattice before restoring fields; do not install twice on
+an already marked domain. KF3 setup/preparation exceptions abort a multi-rank
+MPI calculation through OpenLB's fatal path. All ranks must participate in
+the collective setup/preparation APIs.
+
+Interior derivatives use a second-order centered difference. Near planar walls,
+three connected fluid nodes give a second-order one-sided difference. In thin
+passages only, explicitly known halfway walls with q_wall=0 complete a quadratic
+reconstruction. Unknown topology or insufficient samples is an error, not an
+unannounced first-order fallback. Curved/moving walls and dynamic geometry are
+not covered by this reconstruction.
+
+Register any task that changes populations or force **before** the installed
+PreCollide task. Do not change them between q preparation and collision.
+Parameter values come from the actual Dynamics, so changes are not copied into
+stale postprocessor settings. Direct Block/Cell users must call the corresponding
+preparation stage or supply H themselves. The optimized diagonal-moment q path
+and direct column access are retained. Halo and block/rank equivalence are
+verified for CPU_SISD; no GPU/SIMD neighborhood implementation is claimed.
+
 ## Forcing and equilibrium
 
 `ForcedCUMdynamics` and `ForcedCUMWithBulkDynamics` use force-centered momenta
@@ -156,10 +215,10 @@ the independent reference explicitly tests this distinction.
 ## Example and verification
 
 See `examples/turbulence/cumulant3d/README.md` for rest, uniform, periodic shear
-and short TGV cases, including GR.
+and short TGV cases, including GR and the required KF3 installation.
 `tests/unit/cumulant/README.md` describes independent log/exp references,
 Decimal70 rates, all 27 populations, all 48 signed axis transformations, parameter
-diagnostics, forcing and 1/2/4-rank comparisons.
+diagnostics, stationary walls, thin channels, forcing, and 1/2/4-rank comparisons.
 These short tests are verification; they do not establish long-time stability,
 universal fourth-order convergence, or best parameters for arbitrary flows.
 

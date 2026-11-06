@@ -11,7 +11,8 @@
 #include <vector>
 
 using T=double;
-using D=olb::descriptors::D3Q27<olb::descriptors::FORCE,olb::descriptors::tag::CUM>;
+using D=olb::descriptors::D3Q27<olb::descriptors::FORCE,olb::descriptors::tag::CUM,
+  olb::cumulant::ADVECTION_FLUX,olb::cumulant::ADVECTION_CORRECTION,olb::cumulant::FD_DOMAIN>;
 struct Options {
   std::map<std::string,std::string> v;
   std::string s(std::string k,std::string d="")const{auto i=v.find(k);return i==v.end()?d:i->second;}
@@ -60,6 +61,8 @@ template <class MODEL,bool BULK> int application(const Options& o) {
     std::vector<T> out;
     for(int b=0;b<load.size();++b){auto& block=lattice.getBlock(b);block.forCoreSpatialLocations([&](LatticeR<3> p){
       auto cell=block.get(p);for(int q=0;q<27;++q)out.push_back(cell[q]);
+      for(T x:cell.template getField<cumulant::ADVECTION_FLUX>())out.push_back(x);
+      for(T x:cell.template getField<cumulant::ADVECTION_CORRECTION>())out.push_back(x);
     });}return out;
   };
   std::string phase="setting";auto before=snapshot();
@@ -92,6 +95,7 @@ template <class MODEL,bool BULK> int application(const Options& o) {
     if constexpr(BULK)lattice.template setParameter<collision::CUM_BULK_OMEGA>(T(1.05));
     if constexpr(MODEL::limited)lattice.template setParameter<collision::CUM_LIMITER>({.01,.02,.03});
     if(!o.i("update") && (!o.i("rank_bad") || singleton::mpi().getRank()==1))set(o.f("w1",1.9),o.f("w2",1.05),limits);
+    if constexpr(MODEL::advectionCorrection){if(!bgk)cumulant::installAdvectionCorrection<DY>(lattice,geometry);}
     phase="initialize";lattice.initialize();
     for(int step=0;step<steps;++step) {
       before=snapshot();
@@ -101,6 +105,7 @@ template <class MODEL,bool BULK> int application(const Options& o) {
       }
       phase="before_use";
       if(o.i("explicit"))lattice.validateParameters();
+      if constexpr(MODEL::advectionCorrection){if(o.i("prepare") && !bgk)cumulant::prepareAdvectionCorrection<DY>(lattice);}
       if(o.i("block_only")){for(int b=0;b<load.size();++b)lattice.getBlock(b).collide();}
       else if(o.i("collide_only"))lattice.collide();
       else lattice.collideAndStream();
@@ -145,7 +150,8 @@ int main(int argc,char**argv){
     const auto model=o.s("model","K17");
     int result=3;
     if(model=="K15")result=dispatch<olb::cumulant::K15>(o);else if(model=="K17")result=dispatch<olb::cumulant::K17>(o);
-    else if(model=="K17L")result=dispatch<olb::cumulant::K17L>(o);
+    else if(model=="K17L")result=dispatch<olb::cumulant::K17L>(o);else if(model=="KF3")result=dispatch<olb::cumulant::KF3>(o);
+    else if(model=="KF3L")result=dispatch<olb::cumulant::KF3L>(o);
     if(result==2 && olb::singleton::mpi().getSize()>1)olb::singleton::exit(2);
     return result;
   }catch(const std::invalid_argument& e){
