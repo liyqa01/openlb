@@ -34,6 +34,15 @@
 
 namespace olb {
 
+namespace forcing {
+/** Use the audited Guo/Smagorinsky stress evaluation rather than cached CSE
+ * expressions generated for the historical ForcedWithStress formulation.
+ * The Guo forcing algorithm and physical momenta are unchanged. A dedicated
+ * combination type prevents stale specializations from bypassing the fix.
+ */
+struct SmagorinskyGuo : Guo<momenta::ForcedWithStress> { };
+} // namespace forcing
+
 /// Smagorinsky BGK collision step
 template<typename T, typename DESCRIPTOR, typename MOMENTA=momenta::BulkTuple>
 using SmagorinskyBGKdynamics = dynamics::Tuple<
@@ -69,7 +78,7 @@ using SmagorinskyForcedBGKdynamics = dynamics::Tuple<
   MOMENTA,
   equilibria::SecondOrder,
   collision::SmagorinskyEffectiveOmega<collision::BGK>,
-  forcing::Guo<momenta::ForcedWithStress>
+  forcing::SmagorinskyGuo
 >;
 
 /// LES BGK collision using non-local TAU_EFF per-cell field
