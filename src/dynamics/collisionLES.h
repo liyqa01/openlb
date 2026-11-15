@@ -75,8 +75,27 @@ struct SmagorinskyEffectiveOmega {
   template <concepts::Cell CELL, concepts::Parameters PARAMETERS, typename V=typename CELL::value_t>
   V computeEffectiveOmega(CELL& cell, PARAMETERS& parameters) any_platform {
     V piNeqNormSqr { };
-    MomentaF().computePiNeqNormSqr(cell, piNeqNormSqr);
     const V rho = MomentaF().computeRho(cell);
+    if constexpr (std::is_same_v<typename MomentaF::stress,
+                                momenta::ForcedStress<momenta::BulkStress>>) {
+      // Guo forcing: Pi^neq + rho (u a + a u)/2, evaluated at
+      // the physical (half-force-centred) velocity. Subtracting a/2
+      // again in ForcedStress introduces an artificial O(u a) strain.
+      V u[DESCRIPTOR::d],pi[util::TensorVal<DESCRIPTOR>::n];
+      MomentaF().computeU(cell,u);
+      lbm<DESCRIPTOR>::computeStress(cell,rho,u,pi);
+      const auto acceleration=cell.template getField<descriptors::FORCE>();
+      int k=0;
+      for (int i=0;i<DESCRIPTOR::d;++i) {
+        for (int j=i;j<DESCRIPTOR::d;++j) {
+          pi[k]+=V{0.5}*rho*(u[i]*acceleration[j]+acceleration[i]*u[j]);
+          piNeqNormSqr+=(i==j ? V{1} : V{2})*pi[k]*pi[k];
+          ++k;
+        }
+      }
+    } else {
+      MomentaF().computePiNeqNormSqr(cell, piNeqNormSqr);
+    }
     const V omega = parameters.template get<descriptors::OMEGA>();
     const V smagorinsky = parameters.template get<collision::LES::SMAGORINSKY>();
     V piNeqNorm = util::sqrt(piNeqNormSqr);
