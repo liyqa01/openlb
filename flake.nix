@@ -466,6 +466,8 @@
           # the API reference is published next to the guide
           doxygen
           doxygen-awesome-css
+          # class inheritance diagrams of the API reference (HAVE_DOT in Doxyfile)
+          graphviz
           # doxygen_header.py, example_table.py
           python3
         ];
