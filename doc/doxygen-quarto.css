@@ -27,6 +27,17 @@
     height: var(--olb-top-height);
     margin-bottom: calc(0px - var(--olb-top-height));
   }
+
+  /* The content pane derives its top padding from the same variable,
+     calc(var(--top-height) - 80px), meant to give 40px. With the enlarged
+     variable the page title sat 134px down, below the logo and search box of
+     the sidebar instead of level with its top. The pane already starts below
+     the bar, so keep the intended 40px, and shorten it by the bar so that its
+     bottom stays on screen. */
+  #doc-content {
+    padding-top: 40px;
+    height: calc(100vh - 31px - var(--olb-navbar-height)) !important;
+  }
 }
 
 /* Bootstrap sets the page font on body, which doxygen-awesome also styles; the
