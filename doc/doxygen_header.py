@@ -4,7 +4,7 @@
 The navbar markup and its links are taken from the rendered user guide rather
 than written out again here, so the API reference keeps the same top bar as the
 guide it is published next to. Paths are rewritten one level down, because the
-API reference is served from <site>/api/ while the guide sits at <site>/.
+API reference is served from <site>/api/ while the guide sits at <site>/, see down().
 """
 import re
 import subprocess
@@ -41,9 +41,15 @@ css = [c for c in re.findall(r'<link[^>]+href="([^"]+\.css)"', html)
        if "pseudocode" not in c and "glightbox" not in c and "tippy" not in c]
 
 def down(path: str) -> str:
-    """Rewrite a link from the guide root to one level below it."""
-    return "../" + path[2:] if path.startswith("./") else (
-        "../" + path if not path.startswith(("http", "#", "/")) else path)
+    """Rewrite a link from the guide root to the API reference below it.
+
+    With CREATE_SUBDIRS most pages sit two directories below the API root
+    (e.g. d3/d7c/class....html), so a fixed "../" only fits index.html and
+    friends. doxygen replaces $relpath^ with the path from each page to the API
+    root, and the guide is one level above that."""
+    up = "$relpath^../"
+    return up + path[2:] if path.startswith("./") else (
+        up + path if not path.startswith(("http", "#", "/")) else path)
 
 nav = re.sub(r'(href|src)="(\./[^"]*)"', lambda m: f'{m.group(1)}="{down(m.group(2))}"', nav)
 
