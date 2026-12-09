@@ -38,6 +38,7 @@
 #include "postProcessing.h"
 #include "latticeStatistics.h"
 #include "serializer.h"
+#include "core/singleton.h"
 
 #include "functors/analytical/analyticalF.h"
 
@@ -73,6 +74,10 @@
 #include <map>
 #include <tuple>
 #include <functional>
+#include <exception>
+#include <iostream>
+#include <typeindex>
+#include <algorithm>
 
 namespace olb {
 
@@ -124,6 +129,14 @@ protected:
    **/
   bool _introspectable;
 
+  // Optional host-side validation of operator parameters. No cell data or
+  // StaticParametersD layout changes are needed for setup-time checks.
+  struct ParameterValidation {
+    std::function<void()> validate;
+    std::function<bool()> active;
+  };
+  std::map<std::type_index,ParameterValidation> _parameterValidators;
+
   /// Collision execution policy (resolved by SuperLattice from the LoadBalancer)
   CollisionExecutionPolicy _collisionPolicy{};
 
@@ -134,6 +147,43 @@ public:
   BlockLattice(const Cuboid<T,DESCRIPTOR::d>& cuboid, int padding, Platform platform);
   BlockLattice(Vector<int,DESCRIPTOR::d> size, int padding, Platform platform);
   virtual ~BlockLattice();
+
+  void addParameterValidator(std::type_index owner, std::function<void()> validator,
+                             std::function<bool()> active) {
+    _parameterValidators.insert_or_assign(owner,
+      ParameterValidation{std::move(validator),std::move(active)});
+  }
+
+  /// A rank-local solver error must not strand peers in their next exchange.
+  /// Only operators opting into host validation enable this failure policy.
+  void handleParameterValidationError(const std::exception& error) const {
+#ifdef PARALLEL_MODE_MPI
+    const bool active=std::any_of(_parameterValidators.begin(),_parameterValidators.end(),
+      [](const auto& entry) {return entry.second.active();});
+    if (active && singleton::mpi().getSize()>1) {
+      std::cerr<<"[ParameterValidation rank="<<singleton::mpi().getRank()
+               <<"] FATAL: "<<error.what()<<std::endl;
+      singleton::exit(2);
+    }
+#else
+    (void)error;
+#endif
+  }
+
+  /// Validate complete parameter sets before their next use (also in Release).
+  void validateParameters() {
+    try {
+      for (auto& [owner,entry] : _parameterValidators) entry.validate();
+    } catch (const std::exception& error) {
+      handleParameterValidationError(error);
+      throw;
+    }
+  }
+
+  /// Internal only: field-access inspection uses synthetic, unconfigured cells.
+  void clearParameterValidatorsForIntrospection() {
+    _parameterValidators.clear();
+  }
 
   /// Execute the collide step on the non-overlapping block cells
   virtual void collide() = 0;

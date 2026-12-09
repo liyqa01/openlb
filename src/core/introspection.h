@@ -178,7 +178,16 @@ std::set<FieldTypePromise<T,DESCRIPTOR>> getFieldsAccessedByDynamics() {
   });
 
   lattice.defineDynamics(0, meta::id<DYNAMICS>());
-  lattice.collide();
+  lattice.clearParameterValidatorsForIntrospection();
+  try {
+    lattice.collide();
+  } catch (const std::domain_error&) {
+    // Only an explicitly marked collision may reject the zero-rate synthetic
+    // state after fetching its fields. Real lattice collisions still propagate.
+    if constexpr (requires { DYNAMICS::CollisionO::hasStateDomainChecks; }) {
+      if constexpr (!DYNAMICS::CollisionO::hasStateDomainChecks) throw;
+    } else { throw; }
+  }
 
   std::set<FieldTypePromise<T,DESCRIPTOR>> postCollide;
   lattice.getData().forEach([&](auto& anyFieldType) {
@@ -200,13 +209,20 @@ std::set<FieldTypePromise<T,DESCRIPTOR>> getFieldsAccessedByCollision() {
   lattice.setIntrospectability(false);
 
   lattice.defineDynamics(0, meta::id<DYNAMICS>());
+  lattice.clearParameterValidatorsForIntrospection();
 
   std::set<FieldTypePromise<T,DESCRIPTOR>> preCollide;
   lattice.getData().forEach([&](auto& anyFieldType) {
     preCollide.emplace(anyFieldType.getPromise());
   });
 
-  lattice.collide();
+  try {
+    lattice.collide();
+  } catch (const std::domain_error&) {
+    if constexpr (requires { DYNAMICS::CollisionO::hasStateDomainChecks; }) {
+      if constexpr (!DYNAMICS::CollisionO::hasStateDomainChecks) throw;
+    } else { throw; }
+  }
 
   std::set<FieldTypePromise<T,DESCRIPTOR>> postCollide;
   lattice.getData().forEach([&](auto& anyFieldType) {
