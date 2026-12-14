@@ -21,309 +21,560 @@
  *  Boston, MA  02110-1301, USA.
 */
 
+
 #ifndef DYNAMICS_COLLISION_CUM_H
 #define DYNAMICS_COLLISION_CUM_H
 
 #include "descriptor/definition/cum.h"
+#include "collisionCUMLegacy.h"
+#include "cumulantModels.h"
+#include <limits>
+#include <cmath>
+#include <stdexcept>
+#include <string>
 
 namespace olb {
 
+/// Compile-time model policies sharing the same D3Q27 kernel.
+namespace cumulant {
+template <typename T, typename MODEL, bool CONFIGURABLE_BULK>
+class ParameterValidator;
+/// Non-streaming, lattice-unit fields used only by KF3/KF3L.
+struct ADVECTION_FLUX : descriptors::FIELD_BASE<3> { }; // (u Dxu,v Dyv,w Dzw)
+struct ADVECTION_CORRECTION : descriptors::FIELD_BASE<3> { }; // diagonal divergence
+// 0: unavailable, 1: fluid, 2: explicitly identified stationary halfway wall.
+struct FD_DOMAIN : descriptors::FIELD_BASE<1> { };
+
+template <typename V>
+struct Coefficients {
+  V omega3 = V(1), omega4 = V(1), omega5 = V(1);
+  V A = V(0), B = V(0);
+};
+} // namespace cumulant
+
+/** D3Q27 cumulant kernel, ported from module_collision.f90.
+ *
+ * Geier et al. (2015), doi:10.1016/j.camwa.2015.05.001;
+ * Geier et al. (2017), doi:10.1016/j.jcp.2017.05.040;
+ * Geier et al. (2021), doi:10.1007/s00162-020-00555-7.
+ * K[a][b][c] uses explicit polynomial exponents, as in the Fortran source.
+ * Populations are stored in OpenLB's shifted form f_i-w_i.
+ */
 template <typename DESCRIPTOR>
 struct cum {
-  static_assert(std::is_same<typename DESCRIPTOR::category_tag,
-                             descriptors::tag::CUM>::value,
-                "DESCRIPTOR is tagged as CUM");
+  static_assert(DESCRIPTOR::d == 3 && DESCRIPTOR::q == 27,
+                "Cumulant Dynamics only implemented in D3Q27");
+  static_assert(std::is_same_v<typename DESCRIPTOR::category_tag, descriptors::tag::CUM>,
+                "DESCRIPTOR must be tagged as CUM");
 
-  /// Uses the Chimera Transformation to compute central moments from the population distribution.
-  ///
-  /// FIXME: Somebody should check whether this method in the current form translates well to descriptors
-  /// other than D3Q27.
-  /// FIXME: should the chimera transformation even be used over comuputing the central moments directly?
-  template <typename MOMENTA, typename CELL, typename U,
-            typename V = typename CELL::value_t>
-  static void computeMomenta(MOMENTA& momenta, CELL& cell, U& u) any_platform
-  {
-    // initialize momenta with the populations
-    for (int i = 0; i < DESCRIPTOR::q; i++) {
-      momenta[i] = cell[i];
+  template <typename V> using Tensor = V[3][3][3];
+
+  // Preserve the flat moment ordering exposed by the original Chimera helpers.
+  static constexpr int momentIndices[27][3] = {
+    {1,1,1}, {0,1,1}, {1,0,1}, {1,1,0}, {0,0,1}, {0,2,1}, {0,1,0},
+    {0,1,2}, {1,0,0}, {1,0,2}, {0,0,0}, {0,0,2}, {0,2,0}, {0,2,2},
+    {2,1,1}, {1,2,1}, {1,1,2}, {2,2,1}, {2,0,1}, {2,1,2}, {2,1,0},
+    {1,2,2}, {1,2,0}, {2,2,2}, {2,2,0}, {2,0,2}, {2,0,0}
+  };
+
+  template <typename CELL, typename U, typename V = typename CELL::value_t>
+  static void forwardFunctionToMoment(CELL& cell, const U& u, Tensor<V>& K) any_platform {
+    Tensor<V> f, K2, K1;
+    const V w[3] = {V(1)/V(6), V(2)/V(3), V(1)/V(6)};
+    const V m[3] = {V(1), V(0), V(1)/V(3)};
+    for (int q=0; q<27; ++q) {
+      f[descriptors::c<DESCRIPTOR>(q,0)+1][descriptors::c<DESCRIPTOR>(q,1)+1]
+       [descriptors::c<DESCRIPTOR>(q,2)+1] = cell[q];
     }
-    constexpr auto passes = DESCRIPTOR::q / DESCRIPTOR::d;
-    for (int i = DESCRIPTOR::d - 1; i >= 0; i--) {
-      for (int j = 0; j < passes; j++) {
-        auto [a, b, c] = descriptors::cum_data::velocityIndices<
-            DESCRIPTOR::d, DESCRIPTOR::q>[passes * i + j];
-
-        V k = descriptors::constantK<V, DESCRIPTOR::d, DESCRIPTOR::q>(
-            passes * i + j);
-        V sum        = momenta[a] + momenta[c];
-        V difference = momenta[c] - momenta[a];
-        momenta[a]   = momenta[a] + momenta[b] + momenta[c];
-        momenta[b]   = difference - (momenta[a] + k) * u[i];
-        momenta[c] =
-            sum - V(2) * difference * u[i] + u[i] * u[i] * (momenta[a] + k);
+    for (int i=0; i<3; ++i) {
+      for (int j=0; j<3; ++j) {
+        K2[i][j][0] = (f[i][j][2] + f[i][j][0]) + f[i][j][1];
+        K2[i][j][1] = (f[i][j][2] - f[i][j][0]) - u[2]*(K2[i][j][0] + w[i]*w[j]);
+        K2[i][j][2] = (f[i][j][2] + f[i][j][0]) - V(2)*u[2]*(f[i][j][2] - f[i][j][0])
+                       + u[2]*u[2]*(K2[i][j][0] + w[i]*w[j]);
       }
     }
-  }
-
-  /// Backwards Chimera Transformation to compute population distribution from the central moments
-  /// FIXME: Somebody should check whether this method in the current form translates well to descriptors
-  /// other than D3Q27
-  template <typename MOMENTA, typename CELL, typename U,
-            typename V = typename CELL::value_t>
-  static void computePopulations(MOMENTA& momenta, CELL& cell,
-                                 U& u) any_platform
-  {
-
-    constexpr auto passes = DESCRIPTOR::q / DESCRIPTOR::d;
-    for (int i = 0; i < DESCRIPTOR::d; i++) {
-      for (int j = 0; j < passes; j++) {
-        auto [a, b, c] = descriptors::cum_data::velocityIndices<
-            DESCRIPTOR::d, DESCRIPTOR::q>[passes * i + j];
-        V k = descriptors::constantK<V, DESCRIPTOR::d, DESCRIPTOR::q>(
-            passes * i + j);
-
-        V ma = ((momenta[c] - momenta[b]) * V(0.5) + momenta[b] * u[i] +
-                (momenta[a] + k) * (u[i] * u[i] - u[i]) * V(0.5));
-        V mb = (momenta[a] - momenta[c]) - V(2) * momenta[b] * u[i] -
-               (momenta[a] + k) * u[i] * u[i];
-        V mc = ((momenta[c] + momenta[b]) * V(0.5) + momenta[b] * u[i] +
-                (momenta[a] + k) * (u[i] * u[i] + u[i]) * V(0.5));
-
-        momenta[a] = ma;
-        momenta[b] = mb;
-        momenta[c] = mc;
+    for (int i=0; i<3; ++i) {
+      for (int j=0; j<3; ++j) {
+        K1[i][0][j] = (K2[i][2][j] + K2[i][0][j]) + K2[i][1][j];
+        K1[i][1][j] = (K2[i][2][j] - K2[i][0][j]) - u[1]*(K1[i][0][j] + w[i]*m[j]);
+        K1[i][2][j] = (K2[i][2][j] + K2[i][0][j]) - V(2)*u[1]*(K2[i][2][j] - K2[i][0][j])
+                       + u[1]*u[1]*(K1[i][0][j] + w[i]*m[j]);
       }
     }
-
-    // initialize momenta with the populations
-    for (int i = 0; i < DESCRIPTOR::q; i++) {
-      cell[i] = momenta[i];
+    for (int i=0; i<3; ++i) {
+      for (int j=0; j<3; ++j) {
+        K[0][i][j] = (K1[2][i][j] + K1[0][i][j]) + K1[1][i][j];
+        K[1][i][j] = (K1[2][i][j] - K1[0][i][j]) - u[0]*(K[0][i][j] + m[i]*m[j]);
+        K[2][i][j] = (K1[2][i][j] + K1[0][i][j]) - V(2)*u[0]*(K1[2][i][j] - K1[0][i][j])
+                      + u[0]*u[0]*(K[0][i][j] + m[i]*m[j]);
+      }
     }
   }
 
   template <typename CELL, typename U, typename V = typename CELL::value_t>
-  static V cumCollision(CELL& cell, const V& omega, V& rho, U& u) any_platform
-  {
-    V drho        = rho - 1;
-    V inverse_rho = 1. / rho;
-    V uSqr        = util::normSqr<V, DESCRIPTOR::d>(u);
+  static void backwardMomentToFunction(CELL& cell, const U& u, const Tensor<V>& K) any_platform {
+    Tensor<V> f, K2, K1;
+    const V w[3] = {V(1)/V(6), V(2)/V(3), V(1)/V(6)};
+    const V m[3] = {V(1), V(0), V(1)/V(3)};
+    for (int i=0; i<3; ++i) {
+      for (int j=0; j<3; ++j) {
+        K1[1][i][j] = K[0][i][j]*(V(1)-u[0]*u[0]) - V(2)*u[0]*K[1][i][j]
+                       - K[2][i][j] - m[i]*m[j]*u[0]*u[0];
+        K1[0][i][j] = V(0.5)*((K[0][i][j]+m[i]*m[j])*(u[0]*u[0]-u[0])
+                       + K[1][i][j]*(V(2)*u[0]-V(1)) + K[2][i][j]);
+        K1[2][i][j] = V(0.5)*((K[0][i][j]+m[i]*m[j])*(u[0]*u[0]+u[0])
+                       + K[1][i][j]*(V(2)*u[0]+V(1)) + K[2][i][j]);
+      }
+    }
+    for (int i=0; i<3; ++i) {
+      for (int j=0; j<3; ++j) {
+        K2[i][1][j] = K1[i][0][j]*(V(1)-u[1]*u[1]) - V(2)*u[1]*K1[i][1][j]
+                       - K1[i][2][j] - w[i]*m[j]*u[1]*u[1];
+        K2[i][0][j] = V(0.5)*((K1[i][0][j]+w[i]*m[j])*(u[1]*u[1]-u[1])
+                       + K1[i][1][j]*(V(2)*u[1]-V(1)) + K1[i][2][j]);
+        K2[i][2][j] = V(0.5)*((K1[i][0][j]+w[i]*m[j])*(u[1]*u[1]+u[1])
+                       + K1[i][1][j]*(V(2)*u[1]+V(1)) + K1[i][2][j]);
+      }
+    }
+    for (int i=0; i<3; ++i) {
+      for (int j=0; j<3; ++j) {
+        f[i][j][1] = K2[i][j][0]*(V(1)-u[2]*u[2]) - V(2)*u[2]*K2[i][j][1]
+                      - K2[i][j][2] - w[i]*w[j]*u[2]*u[2];
+        f[i][j][0] = V(0.5)*((K2[i][j][0]+w[i]*w[j])*(u[2]*u[2]-u[2])
+                      + K2[i][j][1]*(V(2)*u[2]-V(1)) + K2[i][j][2]);
+        f[i][j][2] = V(0.5)*((K2[i][j][0]+w[i]*w[j])*(u[2]*u[2]+u[2])
+                      + K2[i][j][1]*(V(2)*u[2]+V(1)) + K2[i][j][2]);
+      }
+    }
+    for (int q=0; q<27; ++q) {
+      cell[q] = f[descriptors::c<DESCRIPTOR>(q,0)+1][descriptors::c<DESCRIPTOR>(q,1)+1]
+                 [descriptors::c<DESCRIPTOR>(q,2)+1];
+    }
+  }
 
-    // compute central moments from the populations and save them in `moments`
-    V moments[DESCRIPTOR::q];
-    computeMomenta(moments, cell, u);
-    auto [mbbb, mabb, mbab, mbba, maab, macb, maba, mabc, mbaa, mbac, maaa,
-          maac, maca, macc, mcbb, mbcb, mbbc, mccb, mcab, mcbc, mcba, mbcc,
-          mbca, mccc, mcca, mcac, mcaa] = moments;
+  template <typename MOMENTA, typename CELL, typename U, typename V=typename CELL::value_t>
+  static void computeMomenta(MOMENTA& moments, CELL& cell, U& u) any_platform {
+    cumulant::legacy::Kernel<DESCRIPTOR>::computeMomenta(moments, cell, u);
+  }
+  template <typename MOMENTA, typename CELL, typename U, typename V=typename CELL::value_t>
+  static void computePopulations(MOMENTA& moments, CELL& cell, U& u) any_platform {
+    cumulant::legacy::Kernel<DESCRIPTOR>::computePopulations(moments, cell, u);
+  }
 
-    const V omega2 =
-        1; // If modified, constants A and B must be modified too!!!
-    const V omega3  = 1;
-    const V omega4  = 1;
-    const V omega5  = 1;
-    const V omega6  = 1;
-    const V omega7  = 1;
-    const V omega10 = 1; // Collision of the sixth order cumulant
+  template <typename V>
+  static cumulant::Coefficients<V> parameterizationDiffusion(V omg_1, V omg_2) any_platform {
+    V omg_3, omg_4, omg_5, A, B;
+    V sig_1, sig_2, sig_1_sqr, sig_2_sqr, sig_12, num_3, num_4, num_5, denom;
+    sig_1 = ( V(2) - omg_1 ) / ( V(2) * omg_1 );
+    sig_2 = ( V(2) - omg_2 ) / ( V(2) * omg_2 );
+    sig_1_sqr = sig_1 * sig_1;
+    sig_2_sqr = sig_2 * sig_2;
+    sig_12 = sig_1 * sig_2;
+    num_3 = V(8) * sig_1 * ( V(5) * sig_2 + sig_1 );
+    num_4 = V(8) * sig_1 * ( sig_2 - V(7) * sig_1 );
+    num_5 = V(24) * sig_1 * ( V(2) * sig_2_sqr + V(9) * sig_12 + sig_1_sqr );
+    omg_3 = num_3 / ( V(2) * sig_2 + sig_1 + V(0.5) * num_3 );
+    omg_4 = num_4 / ( V(2) * sig_2 - V(5) * sig_1 + V(0.5) * num_4 );
+    omg_5 = num_5 / ( V(8) * sig_2_sqr + V(17) * sig_12 + V(2) * sig_1_sqr + V(0.5) * num_5 );
+    denom = ( ( omg_1 - omg_2 ) / ( omg_1 * omg_2 ) ) * ( V(4) * sig_2 - sig_1 );
+    A = - V(2) * ( sig_2_sqr - V(3) * sig_12 - sig_1_sqr ) / denom;
+    B =   V(2) * ( sig_2_sqr + V(16) * sig_12 + sig_1_sqr ) / ( V(3) * denom );
+    return {omg_3,omg_4,omg_5,A,B};
+  }
 
-    // COMPUTE cumulant moments
-    V CUMcbb = mcbb - ((mcaa + 1. / 3) * mabb + 2 * mbba * mbab) * inverse_rho;
-    V CUMbcb = mbcb - ((maca + 1. / 3) * mbab + 2 * mbba * mabb) * inverse_rho;
-    V CUMbbc = mbbc - ((maac + 1. / 3) * mbba + 2 * mbab * mabb) * inverse_rho;
+  template <typename V>
+  static void forwardMomentToCumulant(V drho, V rho, const Tensor<V>& K, Tensor<V>& C) any_platform {
+    // Conserved entries are bookkeeping; collision only uses orders >=2.
+    for(int a=0;a<3;++a) for(int b=0;b<3;++b) for(int c=0;c<3;++c) C[a][b][c]=K[a][b][c];
+    C[1][1][0] = K[1][1][0];
+    C[1][0][1] = K[1][0][1];
+    C[0][1][1] = K[0][1][1];
+    C[0][0][2] = K[0][0][2];
+    C[0][2][0] = K[0][2][0];
+    C[2][0][0] = K[2][0][0];
+    C[1][2][0] = K[1][2][0];
+    C[1][0][2] = K[1][0][2];
+    C[0][1][2] = K[0][1][2];
+    C[2][1][0] = K[2][1][0];
+    C[2][0][1] = K[2][0][1];
+    C[0][2][1] = K[0][2][1];
+    C[1][1][1] = K[1][1][1];
+    C[2][1][1] = K[2][1][1] - ( ( K[2][0][0] + V(1) / V(3) ) * K[0][1][1] + V(2) * K[1][1][0] * K[1][0][1] ) / rho;
+    C[1][2][1] = K[1][2][1] - ( ( K[0][2][0] + V(1) / V(3) ) * K[1][0][1] + V(2) * K[1][1][0] * K[0][1][1] ) / rho;
+    C[1][1][2] = K[1][1][2] - ( ( K[0][0][2] + V(1) / V(3) ) * K[1][1][0] + V(2) * K[1][0][1] * K[0][1][1] ) / rho;
+    C[2][2][0] = K[2][2][0] - ( ( ( K[2][0][0] * K[0][2][0] + V(2) * K[1][1][0] * K[1][1][0] )  + ( K[2][0][0] +
+      K[0][2][0] ) / V(3) ) / rho - ( drho / rho ) / V(9) );
+    C[2][0][2] = K[2][0][2] - ( ( ( K[2][0][0] * K[0][0][2] + V(2) * K[1][0][1] * K[1][0][1] )  + ( K[2][0][0] +
+      K[0][0][2] ) / V(3) ) / rho - ( drho / rho ) / V(9) );
+    C[0][2][2] = K[0][2][2] - ( ( ( K[0][0][2] * K[0][2][0] + V(2) * K[0][1][1] * K[0][1][1] )  + ( K[0][0][2] +
+      K[0][2][0] ) / V(3) ) / rho - ( drho / rho ) / V(9) );
+    C[1][2][2] = K[1][2][2] - ( ( K[0][0][2] * K[1][2][0] + K[0][2][0] * K[1][0][2] + V(4) * K[0][1][1] * K[1][1][1]
+      + V(2) * ( K[1][0][1] * K[0][2][1] + K[1][1][0] * K[0][1][2] ) ) + ( K[1][2][0] + K[1][0][2] ) / V(3) ) / rho;
+    C[2][1][2] = K[2][1][2] - ( ( K[0][0][2] * K[2][1][0] + K[2][0][0] * K[0][1][2] + V(4) * K[1][0][1] * K[1][1][1]
+      + V(2) * ( K[0][1][1] * K[2][0][1] + K[1][1][0] * K[1][0][2] ) ) + ( K[2][1][0] + K[0][1][2] ) / V(3) ) / rho;
+    C[2][2][1] = K[2][2][1] - ( ( K[2][0][0] * K[0][2][1] + K[0][2][0] * K[2][0][1] + V(4) * K[1][1][0] * K[1][1][1]
+      + V(2) * ( K[1][0][1] * K[1][2][0] + K[0][1][1] * K[2][1][0] ) ) + ( K[0][2][1] + K[2][0][1] ) / V(3) ) / rho;
+    C[2][2][2] = K[2][2][2] - ( V(4) * K[1][1][1] * K[1][1][1] + K[2][0][0] * K[0][2][2] + K[0][2][0] * K[2][0][2] +
+      K[0][0][2] * K[2][2][0]  + V(4) * ( K[0][1][1] * K[2][1][1] + K[1][0][1] * K[1][2][1] + K[1][1][0] * K[1][1][2]
+      )  + V(2) * ( K[1][2][0] * K[1][0][2] + K[2][1][0] * K[0][1][2] + K[2][0][1] * K[0][2][1] ) ) / rho  + ( V(4) *
+      ( K[1][0][1] * K[1][0][1] * K[0][2][0] + K[0][1][1] * K[0][1][1] * K[2][0][0] + K[1][1][0] * K[1][1][0] *
+      K[0][0][2] )  + V(2) * K[2][0][0] * K[0][2][0] * K[0][0][2] + V(16) * K[1][1][0] * K[1][0][1] * K[0][1][1] ) / (
+      rho * rho )  - ( V(3) * ( K[0][2][2] + K[2][0][2] + K[2][2][0] ) + ( K[2][0][0] + K[0][2][0] + K[0][0][2] ) ) /
+      ( V(9) * rho )  + V(2) * ( V(2) * ( K[1][0][1] * K[1][0][1] + K[0][1][1] * K[0][1][1] + K[1][1][0] * K[1][1][0]
+      )  + ( K[0][0][2] * K[0][2][0] + K[0][0][2] * K[2][0][0] + K[0][2][0] * K[2][0][0] )  + ( K[0][0][2] +
+      K[0][2][0] + K[2][0][0] ) / V(3) ) / ( V(3) * rho * rho )  + ( drho * drho - drho ) / ( V(27) * rho * rho );
+  }
 
-    V CUMcca =
-        mcca - (((mcaa * maca + 2 * mbba * mbba) + 1. / 3 * (mcaa + maca)) *
-                    inverse_rho -
-                1. / 9 * (drho * inverse_rho));
-    V CUMcac =
-        mcac - (((mcaa * maac + 2 * mbab * mbab) + 1. / 3 * (mcaa + maac)) *
-                    inverse_rho -
-                1. / 9 * (drho * inverse_rho));
-    V CUMacc =
-        macc - (((maac * maca + 2 * mabb * mabb) + 1. / 3 * (maac + maca)) *
-                    inverse_rho -
-                1. / 9 * (drho * inverse_rho));
+  template <typename V>
+  static void backwardCumulantToMoment(V drho, V rho, Tensor<V>& K, const Tensor<V>& C) any_platform {
+    K[1][1][0] = C[1][1][0];
+    K[1][0][1] = C[1][0][1];
+    K[0][1][1] = C[0][1][1];
+    K[0][0][2] = C[0][0][2];
+    K[0][2][0] = C[0][2][0];
+    K[2][0][0] = C[2][0][0];
+    K[1][2][0] = C[1][2][0];
+    K[1][0][2] = C[1][0][2];
+    K[0][1][2] = C[0][1][2];
+    K[2][1][0] = C[2][1][0];
+    K[2][0][1] = C[2][0][1];
+    K[0][2][1] = C[0][2][1];
+    K[1][1][1] = C[1][1][1];
+    K[2][1][1] = C[2][1][1] + ( ( K[2][0][0] + V(1) / V(3) ) * K[0][1][1] + V(2) * K[1][1][0] * K[1][0][1] ) / rho;
+    K[1][2][1] = C[1][2][1] + ( ( K[0][2][0] + V(1) / V(3) ) * K[1][0][1] + V(2) * K[1][1][0] * K[0][1][1] ) / rho;
+    K[1][1][2] = C[1][1][2] + ( ( K[0][0][2] + V(1) / V(3) ) * K[1][1][0] + V(2) * K[1][0][1] * K[0][1][1] ) / rho;
+    K[2][2][0] = C[2][2][0] + ( ( ( K[2][0][0] * K[0][2][0] + V(2) * K[1][1][0] * K[1][1][0] )  + ( K[2][0][0] +
+      K[0][2][0] ) / V(3) ) / rho - ( drho / rho ) / V(9) );
+    K[2][0][2] = C[2][0][2] + ( ( ( K[2][0][0] * K[0][0][2] + V(2) * K[1][0][1] * K[1][0][1] )  + ( K[2][0][0] +
+      K[0][0][2] ) / V(3) ) / rho - ( drho / rho ) / V(9) );
+    K[0][2][2] = C[0][2][2] + ( ( ( K[0][0][2] * K[0][2][0] + V(2) * K[0][1][1] * K[0][1][1] )  + ( K[0][0][2] +
+      K[0][2][0] ) / V(3) ) / rho - ( drho / rho ) / V(9) );
+    K[1][2][2] = C[1][2][2] + ( ( K[0][0][2] * K[1][2][0] + K[0][2][0] * K[1][0][2] + V(4) * K[0][1][1] * K[1][1][1]
+      + V(2) * ( K[1][0][1] * K[0][2][1] + K[1][1][0] * K[0][1][2] ) ) + ( K[1][2][0] + K[1][0][2] ) / V(3) ) / rho;
+    K[2][1][2] = C[2][1][2] + ( ( K[0][0][2] * K[2][1][0] + K[2][0][0] * K[0][1][2] + V(4) * K[1][0][1] * K[1][1][1]
+      + V(2) * ( K[0][1][1] * K[2][0][1] + K[1][1][0] * K[1][0][2] ) ) + ( K[2][1][0] + K[0][1][2] ) / V(3) ) / rho;
+    K[2][2][1] = C[2][2][1] + ( ( K[2][0][0] * K[0][2][1] + K[0][2][0] * K[2][0][1] + V(4) * K[1][1][0] * K[1][1][1]
+      + V(2) * ( K[1][0][1] * K[1][2][0] + K[0][1][1] * K[2][1][0] ) ) + ( K[0][2][1] + K[2][0][1] ) / V(3) ) / rho;
+    K[2][2][2] = C[2][2][2] + ( V(4) * K[1][1][1] * K[1][1][1] + K[2][0][0] * K[0][2][2] + K[0][2][0] * K[2][0][2] +
+      K[0][0][2] * K[2][2][0]  + V(4) * ( K[0][1][1] * K[2][1][1] + K[1][0][1] * K[1][2][1] + K[1][1][0] * K[1][1][2]
+      )  + V(2) * ( K[1][2][0] * K[1][0][2] + K[2][1][0] * K[0][1][2] + K[2][0][1] * K[0][2][1] ) ) / rho  - ( V(4) *
+      ( K[1][0][1] * K[1][0][1] * K[0][2][0] + K[0][1][1] * K[0][1][1] * K[2][0][0] + K[1][1][0] * K[1][1][0] *
+      K[0][0][2] )  + V(2) * K[2][0][0] * K[0][2][0] * K[0][0][2] + V(16) * K[1][1][0] * K[1][0][1] * K[0][1][1] ) / (
+      rho * rho )  + ( V(3) * ( K[0][2][2] + K[2][0][2] + K[2][2][0] ) + ( K[2][0][0] + K[0][2][0] + K[0][0][2] ) ) /
+      ( V(9) * rho )  - V(2) * ( V(2) * ( K[1][0][1] * K[1][0][1] + K[0][1][1] * K[0][1][1] + K[1][1][0] * K[1][1][0]
+      )  + ( K[0][0][2] * K[0][2][0] + K[0][0][2] * K[2][0][0] + K[0][2][0] * K[2][0][0] )  + ( K[0][0][2] +
+      K[0][2][0] + K[2][0][0] ) / V(3) ) / ( V(3) * rho * rho )  - ( drho * drho - drho ) / ( V(27) * rho * rho );
+  }
 
-    // fifth order cumulant moments
-    V CUMbcc = mbcc - ((maac * mbca + maca * mbac + 4 * mabb * mbbb +
-                        2 * (mbab * macb + mbba * mabc)) +
-                       1. / 3 * (mbca + mbac)) *
-                          inverse_rho;
-    V CUMcbc = mcbc - ((maac * mcba + mcaa * mabc + 4 * mbab * mbbb +
-                        2 * (mabb * mcab + mbba * mbac)) +
-                       1. / 3 * (mcba + mabc)) *
-                          inverse_rho;
-    V CUMccb = mccb - ((mcaa * macb + maca * mcab + 4 * mbba * mbbb +
-                        2 * (mbab * mbca + mabb * mcba)) +
-                       1. / 3 * (macb + mcab)) *
-                          inverse_rho;
+  template <typename V>
+  static void computeDiagonalGradients(V rho, V omega1, V omega2, const Tensor<V>& K, const Tensor<V>& C, V* grad) any_platform {
+    const V shear=V(0.5)*omega1/rho;
+    const V bulk=V(0.5)*omega2/rho*(C[2][0][0]+C[0][2][0]+C[0][0][2]-K[0][0][0]);
+    // Evaluate each diagonal directly: do not obtain a tiny gy/gz by cancelling
+    // an already rounded gx against a second, large normal-mode contribution.
+    grad[0]=-shear*(V(2)*C[2][0][0]-C[0][2][0]-C[0][0][2])-bulk;
+    grad[1]=-shear*(V(2)*C[0][2][0]-C[2][0][0]-C[0][0][2])-bulk;
+    grad[2]=-shear*(V(2)*C[0][0][2]-C[2][0][0]-C[0][2][0])-bulk;
+  }
 
-    // sixth order cumulant moments
-    V CUMccc =
-        mccc +
-        ((-4 * mbbb * mbbb - (mcaa * macc + maca * mcac + maac * mcca) -
-          4 * (mabb * mcbb + mbab * mbcb + mbba * mbbc) -
-          2 * (mbca * mbac + mcba * mabc + mcab * macb)) *
-             inverse_rho +
-         (4 * (mbab * mbab * maca + mabb * mabb * mcaa + mbba * mbba * maac) +
-          2 * (mcaa * maca * maac) + 16 * mbba * mbab * mabb) *
-             inverse_rho * inverse_rho -
-         1. / 3 * (macc + mcac + mcca) * inverse_rho -
-         1. / 9 * (mcaa + maca + maac) * inverse_rho +
-         (2 * (mbab * mbab + mabb * mabb + mbba * mbba) +
-          (maac * maca + maac * mcaa + maca * mcaa) +
-          1. / 3 * (maac + maca + mcaa)) *
-             inverse_rho * inverse_rho * 2. / 3 +
-         1. / 27 * ((drho * drho - drho) * inverse_rho * inverse_rho));
+  template <typename V>
+  static void computeVelocityGradients(V rho, V omega1, V omega2, const Tensor<V>& K, const Tensor<V>& C, V (&grad)[6]) any_platform {
+    computeDiagonalGradients(rho,omega1,omega2,K,C,grad);
+    grad[3] = - V(3) * omega1 / rho * C[1][1][0];
+    grad[4] = - V(3) * omega1 / rho * C[1][0][1];
+    grad[5] = - V(3) * omega1 / rho * C[0][1][1];
+  }
 
-    // Moment renaming
-    V mxxPyyPzz = mcaa + maca + maac;
-    V mxxMyy    = mcaa - maca;
-    V mxxMzz    = mcaa - maac;
+  /// Restrict the same conditioned tensor transform to 000, 200, 020 and 002.
+  /// Operation order of every retained entry equals forwardFunctionToMoment.
+  /// Other entries of K are deliberately unspecified and are never read by q.
+  template <typename CELL, typename U, typename V=typename CELL::value_t>
+  static void forwardDiagonalMoments(CELL& cell, const U& u, Tensor<V>& K) any_platform {
+    Tensor<V> f;
+    V z0[3][3],z2[3][3],y0[3],y2[3],yz2[3];
+    const V w[3]={V(1)/V(6),V(2)/V(3),V(1)/V(6)};
+    for (int q=0; q<27; ++q) {
+      f[descriptors::c<DESCRIPTOR>(q,0)+1][descriptors::c<DESCRIPTOR>(q,1)+1]
+       [descriptors::c<DESCRIPTOR>(q,2)+1]=cell[q];
+    }
+    for (int i=0; i<3; ++i) {
+      for (int j=0; j<3; ++j) {
+        z0[i][j]=(f[i][j][2]+f[i][j][0])+f[i][j][1];
+        z2[i][j]=(f[i][j][2]+f[i][j][0])-V(2)*u[2]*(f[i][j][2]-f[i][j][0])
+          +u[2]*u[2]*(z0[i][j]+w[i]*w[j]);
+      }
+      y0[i]=(z0[i][2]+z0[i][0])+z0[i][1];
+      y2[i]=(z0[i][2]+z0[i][0])-V(2)*u[1]*(z0[i][2]-z0[i][0])
+        +u[1]*u[1]*(y0[i]+w[i]);
+      yz2[i]=(z2[i][2]+z2[i][0])+z2[i][1];
+    }
+    K[0][0][0]=(y0[2]+y0[0])+y0[1];
+    K[2][0][0]=(y0[2]+y0[0])-V(2)*u[0]*(y0[2]-y0[0])
+      +u[0]*u[0]*(K[0][0][0]+V(1));
+    K[0][2][0]=(y2[2]+y2[0])+y2[1];
+    K[0][0][2]=(yz2[2]+yz2[0])+yz2[1];
+  }
 
-    V mxxyPyzz = mcba + mabc;
-    V mxxyMyzz = mcba - mabc;
+  template <typename CELL, typename U, typename V=typename CELL::value_t>
+  static void computeAdvectionFlux(CELL& cell, V rho, const U& u,
+                                   V omega1, V omega2, V (&flux)[3]) any_platform {
+    Tensor<V> K;
+    forwardDiagonalMoments(cell,u,K);
+    V grad[3];
+    // Second cumulants equal second central moments in this representation.
+    computeDiagonalGradients(rho,omega1,omega2,K,K,grad);
+    for (int d=0; d<3; ++d) flux[d]=u[d]*grad[d];
+  }
 
-    V mxxzPyyz = mcab + macb;
-    V mxxzMyyz = mcab - macb;
+  /// Explicit third-order rate policy. New policies currently target CPU scalar storage.
+  template <typename MODEL, typename V>
+  static V thirdOrderRate(V value, V rate, V rho, V limit, V gr=V(0)) any_platform {
+    const V magnitude=util::fabs(value);
+    if constexpr (MODEL::thirdOrderPolicy==cumulant::ThirdOrderPolicy::Soft) {
+      return rate+(V(1)-rate)*magnitude/(rho*limit+magnitude);
+    } else if constexpr (cumulant::usesGR<MODEL>) {
+      static_assert(std::is_floating_point_v<V>, "Gehrke and Rung (2022) policies require CPU scalar floating point");
+      if (!std::isfinite(value) || !std::isfinite(gr) || gr<V(0)
+          || !std::isfinite(rate) || !(rate>V(0) && rate<V(2))
+          || !std::isfinite(rho) || !(rho>V(0))) {
+        throw std::domain_error(std::string(MODEL::name)+": non-finite/invalid C, rho, base rate or C_omega; C="
+          +std::to_string(value)+", rho="+std::to_string(rho)+", rate="+std::to_string(rate)+", C_omega="+std::to_string(gr));
+      }
+      V effective=rate;
+      effective=rate*(V(1)+gr*magnitude); // raw, density-scaled C, not |C|/rho
+      if (!std::isfinite(effective) || !(effective>V(0) && effective<V(2))) {
+        throw std::domain_error(std::string(MODEL::name)+": computed third-order rate outside (0,2); no clipping; base="
+          +std::to_string(rate)+", C="+std::to_string(value)+", C_omega="+std::to_string(gr));
+      }
+      return effective;
+    } else {
+      return rate;
+    }
+  }
 
-    V mxyyPxzz = mbca + mbac;
-    V mxyyMxzz = mbca - mbac;
+  template <typename MODEL, typename V>
+  static V relaxThirdOrder(V value, V rate, V rho, V limit, V gr=V(0)) any_platform {
+    if constexpr (cumulant::usesGR<MODEL>) {
+      const V effective=thirdOrderRate<MODEL>(value,rate,rho,limit,gr);
+      return (V(1)-effective)*value;
+    } else if constexpr (MODEL::limited) {
+      const V magnitude = util::fabs(value);
+      const V scale=rho*limit;
+      const V denominator=scale+magnitude;
+      // (1-effective)*value = (1-rate)*value*scale/(scale+|value|).
+      // Divide the larger operand first to retain tiny limited residuals.
+      if (magnitude<=scale) {
+        return ((V(1)-rate)*value)*(scale/denominator);
+      }
+      return ((V(1)-rate)*scale)*(value/denominator);
+    } else {
+      return (V(1)-rate)*value;
+    }
+  }
 
-    // Relaxation of second order cumulants with no correction terms
-    mxxPyyPzz += omega2 * (maaa - mxxPyyPzz);
-    mxxMyy += -(-omega) * (-mxxMyy);
-    mxxMzz += -(-omega) * (-mxxMzz);
+  template <typename MODEL, typename V, typename U>
+  static void collisionCumulant(V rho, const U& u, V omega1, V omega2,
+                               const cumulant::Coefficients<V>& coeff, const V (&limiter)[3],
+                               const Tensor<V>& K, Tensor<V>& C,
+                               const V* advection=nullptr, V gr=V(0)) any_platform {
+    V grad[6], a1, a2, a3;
+    computeVelocityGradients(rho,omega1,omega2,K,C,grad);
+    C[1][1][0] = ( V(1) - omega1 ) * C[1][1][0];
+    C[1][0][1] = ( V(1) - omega1 ) * C[1][0][1];
+    C[0][1][1] = ( V(1) - omega1 ) * C[0][1][1];
+    a1 = ( V(1) - omega1 ) * ( C[2][0][0] - C[0][2][0]            );
+    a2 = ( V(1) - omega1 ) * ( C[2][0][0]            - C[0][0][2] );
+    a3 = ( V(1) - omega2 ) * ( C[2][0][0] + C[0][2][0] + C[0][0][2] ) + K[0][0][0] * omega2;
+    a1 = a1 - V(3) * rho * ( V(1) - V(0.5) * omega1 ) * ( u[0] * u[0] * grad[0] - u[1] * u[1] * grad[1]                     );
+    a2 = a2 - V(3) * rho * ( V(1) - V(0.5) * omega1 ) * ( u[0] * u[0] * grad[0]                     - u[2] * u[2] * grad[2] );
+    a3 = a3 - V(3) * rho * ( V(1) - V(0.5) * omega2 ) * ( u[0] * u[0] * grad[0] + u[1] * u[1] * grad[1] + u[2] * u[2] * grad[2] );
+    if constexpr (MODEL::advectionCorrection) {
+      // Geier et al. (2021), A.43--A.45. H is evaluated at this same time level.
+      const V sigma=(V(2)-omega1)/(V(2)*omega1);
+      const V shear=rho*omega1*(V(2)*sigma*sigma-V(1)/V(6));
+      const V bulk=rho*(V(6)-V(3)*(omega1+omega2)+omega1*omega2)/(V(3)*omega1);
+      a1 += shear*(advection[0]-advection[1]);
+      a2 += shear*(advection[0]-advection[2]);
+      a3 += bulk*(advection[0]+advection[1]+advection[2]);
+    }
+    C[2][0][0] = ( a1 + a2 + a3 ) / V(3);
+    C[0][2][0] = C[2][0][0] - a1;
+    C[0][0][2] = C[2][0][0] - a2;
 
-    mabb += omega * (-mabb);
-    mbab += omega * (-mbab);
-    mbba += omega * (-mbba);
+    // Third-order sums, differences and C111 have distinct rates (2017).
+    a1 = relaxThirdOrder<MODEL>(C[1][2][0]+C[1][0][2],coeff.omega3,rho,limiter[0],gr);
+    a2 = relaxThirdOrder<MODEL>(C[1][2][0]-C[1][0][2],coeff.omega4,rho,limiter[1],gr);
+    C[1][2][0] = V(0.5)*(a1+a2); C[1][0][2] = V(0.5)*(a1-a2);
+    a1 = relaxThirdOrder<MODEL>(C[2][1][0]+C[0][1][2],coeff.omega3,rho,limiter[0],gr);
+    a2 = relaxThirdOrder<MODEL>(C[2][1][0]-C[0][1][2],coeff.omega4,rho,limiter[1],gr);
+    C[2][1][0] = V(0.5)*(a1+a2); C[0][1][2] = V(0.5)*(a1-a2);
+    a1 = relaxThirdOrder<MODEL>(C[2][0][1]+C[0][2][1],coeff.omega3,rho,limiter[0],gr);
+    a2 = relaxThirdOrder<MODEL>(C[2][0][1]-C[0][2][1],coeff.omega4,rho,limiter[1],gr);
+    C[2][0][1] = V(0.5)*(a1+a2); C[0][2][1] = V(0.5)*(a1-a2);
+    C[1][1][1] = relaxThirdOrder<MODEL>(C[1][1][1],coeff.omega5,rho,limiter[2],gr);
 
-    // Relaxation of third order cumulants
-    //  no limiter
-    mbbb += omega4 * (-mbbb);
-    mxxyPyzz += omega3 * (-mxxyPyzz);
-    mxxyMyzz += omega4 * (-mxxyMyzz);
-    mxxzPyyz += omega3 * (-mxxzPyyz);
-    mxxzMyyz += omega4 * (-mxxzMyyz);
-    mxyyPxzz += omega3 * (-mxyyPxzz);
-    mxyyMxzz += omega4 * (-mxyyMxzz);
+    // All selected models use omega6..omega10 = 1.
+    if constexpr (MODEL::optimizedDiffusion) {
+      const V sigma = (V(2)-omega1)/(V(2)*omega1);
+      // Algebraic inversion of the two normal modes and their trace (rates=1).
+      // The absent axis cancels exactly before floating-point evaluation.
+      const V fourth=-V(2)*sigma*coeff.A*rho/V(3);
+      C[2][2][0]=fourth*(grad[0]+grad[1]);
+      C[2][0][2]=fourth*(grad[0]+grad[2]);
+      C[0][2][2]=fourth*(grad[1]+grad[2]);
+      C[2][1][1] = -sigma*coeff.B*rho*grad[5]/V(3);
+      C[1][2][1] = -sigma*coeff.B*rho*grad[4]/V(3);
+      C[1][1][2] = -sigma*coeff.B*rho*grad[3]/V(3);
+    } else {
+      C[2][2][0]=C[2][0][2]=C[0][2][2]=V(0);
+      C[2][1][1]=C[1][2][1]=C[1][1][2]=V(0);
+    }
+    C[2][2][1]=C[2][1][2]=C[1][2][2]=C[2][2][2]=V(0);
+  }
 
-    // Compute inverse linear combinations of second and third order cumulants
-    mcaa = 1. / 3 * (mxxMyy + mxxMzz + mxxPyyPzz);
-    maca = 1. / 3 * (-2 * mxxMyy + mxxMzz + mxxPyyPzz);
-    maac = 1. / 3 * (mxxMyy - 2 * mxxMzz + mxxPyyPzz);
+  template <typename MODEL, typename CELL, typename U, typename V=typename CELL::value_t>
+  static V collide(CELL& cell, V omega1, V omega2, V rho, const U& u, const V (&limiter)[3], V gr=V(0)) any_platform {
+    Tensor<V> K, C;
+    forwardFunctionToMoment(cell,u,K);
+    forwardMomentToCumulant(rho-V(1),rho,K,C);
+    cumulant::Coefficients<V> coeff;
+    if constexpr (MODEL::optimizedDiffusion) coeff=parameterizationDiffusion(omega1,omega2);
+    if constexpr (MODEL::advectionCorrection) {
+      const auto field=cell.template getField<cumulant::ADVECTION_CORRECTION>();
+      const V advection[3]={field[0],field[1],field[2]};
+      collisionCumulant<MODEL>(rho,u,omega1,omega2,coeff,limiter,K,C,advection,gr);
+    } else {
+      collisionCumulant<MODEL>(rho,u,omega1,omega2,coeff,limiter,K,C,static_cast<const V*>(nullptr),gr);
+    }
+    backwardCumulantToMoment(rho-V(1),rho,K,C);
+    // Force-centered momenta supply u=j/rho+g/2. No additional Guo forcing.
+    K[1][0][0]=-K[1][0][0]; K[0][1][0]=-K[0][1][0]; K[0][0][1]=-K[0][0][1];
+    backwardMomentToFunction(cell,u,K);
+    return util::normSqr<V,3>(u);
+  }
 
-    mcba = (mxxyMyzz + mxxyPyzz) * 0.5;
-    mabc = (-mxxyMyzz + mxxyPyzz) * 0.5;
-    mcab = (mxxzMyyz + mxxzPyyz) * 0.5;
-    macb = (-mxxzMyyz + mxxzPyyz) * 0.5;
-    mbca = (mxyyMxzz + mxyyPxzz) * 0.5;
-    mbac = (-mxyyMxzz + mxyyPxzz) * 0.5;
+  // Explicit replay of the published pre-extension numerical operator.
+  template <typename CELL, typename U, typename V=typename CELL::value_t>
+  static V legacyCollision(CELL& cell, const V& omega, V& rho, U& u) any_platform {
+    return cumulant::legacy::Kernel<DESCRIPTOR>::cumCollision(cell,omega,rho,u);
+  }
 
-    CUMacc = (1 - omega6) * (CUMacc);
-    CUMcac = (1 - omega6) * (CUMcac);
-    CUMcca = (1 - omega6) * (CUMcca);
-    CUMbbc = (1 - omega6) * (CUMbbc);
-    CUMbcb = (1 - omega6) * (CUMbcb);
-    CUMcbb = (1 - omega6) * (CUMcbb);
-
-    CUMbcc += omega7 * (-CUMbcc);
-    CUMcbc += omega7 * (-CUMcbc);
-    CUMccb += omega7 * (-CUMccb);
-
-    CUMccc += omega10 * (-CUMccc);
-
-    // Compute central moments from post collision cumulants
-    mcbb = CUMcbb +
-           1. / 3 * ((3 * mcaa + 1) * mabb + 6 * mbba * mbab) * inverse_rho;
-    mbcb = CUMbcb +
-           1. / 3 * ((3 * maca + 1) * mbab + 6 * mbba * mabb) * inverse_rho;
-    mbbc = CUMbbc +
-           1. / 3 * ((3 * maac + 1) * mbba + 6 * mbab * mabb) * inverse_rho;
-
-    mcca = CUMcca + (((mcaa * maca + 2 * mbba * mbba) * 9 + 3 * (mcaa + maca)) *
-                         inverse_rho -
-                     (drho * inverse_rho)) *
-                        1. / 9;
-    mcac = CUMcac + (((mcaa * maac + 2 * mbab * mbab) * 9 + 3 * (mcaa + maac)) *
-                         inverse_rho -
-                     (drho * inverse_rho)) *
-                        1. / 9;
-    macc = CUMacc + (((maac * maca + 2 * mabb * mabb) * 9 + 3 * (maac + maca)) *
-                         inverse_rho -
-                     (drho * inverse_rho)) *
-                        1. / 9;
-
-    mbcc = CUMbcc + 1. / 3 *
-                        (3 * (maac * mbca + maca * mbac + 4 * mabb * mbbb +
-                              2 * (mbab * macb + mbba * mabc)) +
-                         (mbca + mbac)) *
-                        inverse_rho;
-    mcbc = CUMcbc + 1. / 3 *
-                        (3 * (maac * mcba + mcaa * mabc + 4 * mbab * mbbb +
-                              2 * (mabb * mcab + mbba * mbac)) +
-                         (mcba + mabc)) *
-                        inverse_rho;
-    mccb = CUMccb + 1. / 3 *
-                        (3 * (mcaa * macb + maca * mcab + 4 * mbba * mbbb +
-                              2 * (mbab * mbca + mabb * mcba)) +
-                         (macb + mcab)) *
-                        inverse_rho;
-
-    mccc =
-        CUMccc -
-        ((-4 * mbbb * mbbb - (mcaa * macc + maca * mcac + maac * mcca) -
-          4 * (mabb * mcbb + mbab * mbcb + mbba * mbbc) -
-          2 * (mbca * mbac + mcba * mabc + mcab * macb)) *
-             inverse_rho +
-         (4 * (mbab * mbab * maca + mabb * mabb * mcaa + mbba * mbba * maac) +
-          2 * (mcaa * maca * maac) + 16 * mbba * mbab * mabb) *
-             inverse_rho * inverse_rho -
-         1. / 9 * (macc + mcac + mcca) * inverse_rho -
-         1. / 9 * (mcaa + maca + maac) * inverse_rho +
-         (2 * (mbab * mbab + mabb * mabb + mbba * mbba) +
-          (maac * maca + maac * mcaa + maca * mcaa) +
-          1. / 3 * (maac + maca + mcaa)) *
-             inverse_rho * inverse_rho * 2. / 3 +
-         1. / 27 * ((drho * drho - drho) * inverse_rho * inverse_rho));
-
-    // Add acceleration (body force) to first order cumulants
-    mbaa = -mbaa;
-    maba = -maba;
-    maab = -maab;
-
-    // Chimera transform from central moments to well conditioned distributions
-    computePopulations(moments, cell, u);
-
-    return uSqr;
+  // Keep the direct development API: verified K15, with optional explicit bulk.
+  template <typename CELL, typename U, typename V=typename CELL::value_t>
+  static V cumCollision(CELL& cell, const V& omega, V& rho, U& u,
+                        const V& omega2=V(1)) any_platform {
+    const V limiter[3]={V(0),V(0),V(0)};
+    return collide<cumulant::K15>(cell,omega,omega2,rho,u,limiter);
   }
 };
 
-
 namespace collision {
-  struct CUM {
-  using parameters = typename meta::list<descriptors::OMEGA>;
 
-  static std::string getName() {
-    return "CUM";
+// Retained from the existing devel implementation. Explicitly set when used.
+struct CUM_BULK_OMEGA : public descriptors::FIELD_BASE<1> {
+  static constexpr bool isCumulantParameter = true;
+  template <typename T, typename DESCRIPTOR>
+  static constexpr auto getInitialValue() { return FieldD<T,DESCRIPTOR,CUM_BULK_OMEGA>(T(1)); }
+  template <typename T, typename DESCRIPTOR, typename FIELD>
+  static constexpr auto isValid(FieldD<T,DESCRIPTOR,FIELD> value) { return value[0]>T(0) && value[0]<T(2); }
+};
+
+/// Positive lambda3, lambda4, lambda5; required by K17L and KF3L.
+struct CUM_LIMITER : public descriptors::FIELD_BASE<3> {
+  static constexpr bool isCumulantParameter = true;
+  template <typename T, typename DESCRIPTOR, typename FIELD>
+  static constexpr auto isValid(FieldD<T,DESCRIPTOR,FIELD> value) {
+    return value[0]>T(0) && value[0]<=std::numeric_limits<T>::max()
+        && value[1]>T(0) && value[1]<=std::numeric_limits<T>::max()
+        && value[2]>T(0) && value[2]<=std::numeric_limits<T>::max();
   }
+};
 
+/// Fixed coefficient Re_Delta/(10 Ma); raw-C GR policies only.
+struct CUM_GR_COEFFICIENT : public descriptors::FIELD_BASE<1> {
+  static constexpr bool isCumulantParameter = true;
+  template <typename T, typename DESCRIPTOR, typename FIELD>
+  static constexpr auto isValid(FieldD<T,DESCRIPTOR,FIELD> value) {
+    return value[0]>=T(0) && value[0]<=std::numeric_limits<T>::max();
+  }
+};
+
+/// The standard CUM collision; model and bulk-parameter access are compile-time.
+struct CUM {
+  template <typename MODEL, bool CONFIGURABLE_BULK=false>
+  struct WithModel {
+    static_assert(cumulant::supportedModel<MODEL>, "Unsupported cumulant model");
+    using BulkParameters=std::conditional_t<CONFIGURABLE_BULK,
+        meta::list<descriptors::OMEGA,CUM_BULK_OMEGA>,meta::list<descriptors::OMEGA>>;
+    using ModelParameters=std::conditional_t<MODEL::limited,
+        typename BulkParameters::template append<CUM_LIMITER>,BulkParameters>;
+    using parameters=std::conditional_t<cumulant::usesGR<MODEL>,
+        typename ModelParameters::template append<CUM_GR_COEFFICIENT>,ModelParameters>;
+    static std::string getName() {
+      return std::string("CUM/")+MODEL::name+(CONFIGURABLE_BULK ? "/bulk" : "");
+    }
+    template <typename DESCRIPTOR, typename MOMENTA, typename EQUILIBRIUM>
+    struct type {
+      static constexpr bool advectionCorrection = MODEL::advectionCorrection;
+      // Numeric dummy field probes have zero rates. State-domain errors may be
+      // ignored there after all accessed fields were fetched, never in a solver.
+      static constexpr bool hasStateDomainChecks = cumulant::usesGR<MODEL>;
+      template <typename T>
+      using ParameterValidation=cumulant::ParameterValidator<T,MODEL,CONFIGURABLE_BULK>;
+      using MomentaF=typename MOMENTA::template type<DESCRIPTOR>;
+      using EquilibriumF=typename EQUILIBRIUM::template type<DESCRIPTOR,MOMENTA>;
+      template <typename CELL, typename PARAMETERS, typename V=typename CELL::value_t>
+      CellStatistic<V> apply(CELL& cell, PARAMETERS& params) any_platform {
+        const V omega=params.template get<descriptors::OMEGA>();
+        V omega2=V(1), limiter[3]={V(0),V(0),V(0)};
+        if constexpr (CONFIGURABLE_BULK) omega2=params.template get<CUM_BULK_OMEGA>();
+        if constexpr (MODEL::limited) {
+          const auto lambda=params.template get<CUM_LIMITER>();
+          for (int i=0;i<3;++i) limiter[i]=lambda[i];
+        }
+        V rho,u[DESCRIPTOR::d];
+        MomentaF().computeRhoU(cell,rho,u);
+        V gr=V(0);
+        if constexpr (cumulant::usesGR<MODEL>) gr=params.template get<CUM_GR_COEFFICIENT>();
+        const V uSqr=cum<DESCRIPTOR>::template collide<MODEL>(cell,omega,omega2,rho,u,limiter,gr);
+        return {rho,uSqr};
+      }
+    };
+  };
+  using parameters=typename WithModel<cumulant::K15>::parameters;
+  template <typename DESCRIPTOR, typename MOMENTA, typename EQUILIBRIUM>
+  using type=typename WithModel<cumulant::K15>::template type<DESCRIPTOR,MOMENTA,EQUILIBRIUM>;
+  static std::string getName() { return "CUM"; }
+};
+
+/// Replay only: the unmodified published collision does not relax its modes.
+struct LegacyCUM {
+  // Archived numerical behavior, including its structured-binding copy bug.
+  using parameters = meta::list<descriptors::OMEGA>;
   template <typename DESCRIPTOR, typename MOMENTA, typename EQUILIBRIUM>
   struct type {
-
-    static_assert(DESCRIPTOR::d==3 && DESCRIPTOR::q == 27, "Cumulant Dynamics only implemented in D3Q27");
+    static constexpr bool advectionCorrection = false;
     using MomentaF = typename MOMENTA::template type<DESCRIPTOR>;
     using EquilibriumF = typename EQUILIBRIUM::template type<DESCRIPTOR,MOMENTA>;
-
     template <typename CELL, typename PARAMETERS, typename V=typename CELL::value_t>
     CellStatistic<V> apply(CELL& cell, PARAMETERS& parameters) any_platform {
+      // Concept probes use a D2Q9 placeholder without executing this body.
+      static_assert(DESCRIPTOR::d == 3 && DESCRIPTOR::q == 27,
+                    "Cumulant Dynamics only implemented in D3Q27");
       const V omega = parameters.template get<descriptors::OMEGA>();
       V rho, u[DESCRIPTOR::d];
       MomentaF().computeRhoU(cell, rho, u);
-      V uSqr = cum<DESCRIPTOR>::cumCollision(cell, omega, rho, u);
-      return {rho, uSqr};
-    };
+      return {rho, cumulant::legacy::Kernel<DESCRIPTOR>::cumCollision(cell, omega, rho, u)};
+    }
   };
+  static std::string getName() { return "LegacyCUM"; }
 };
-}
-}
+
+// Compatibility alias for the existing devel API, sharing the same kernel.
+using CUMWithBulk=CUM::WithModel<cumulant::K15,true>;
+
+} // namespace collision
+} // namespace olb
+#include "cumulantParameters.h"
 #endif

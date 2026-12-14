@@ -377,9 +377,18 @@ void SuperLattice<T,DESCRIPTOR>::forBlocksOnPlatform(F f) {
 }
 
 template<typename T, typename DESCRIPTOR>
+void SuperLattice<T,DESCRIPTOR>::validateParameters()
+{
+  for (int iC=0; iC<this->_loadBalancer.size(); ++iC) {
+    _block[iC]->validateParameters();
+  }
+}
+
+template<typename T, typename DESCRIPTOR>
 void SuperLattice<T,DESCRIPTOR>::initialize()
 {
   if (!_initialized) {
+    validateParameters();
     if (!_converter) {
       throw std::runtime_error("Each SuperLattice must be assigned a UnitConverter");
     }
@@ -1003,6 +1012,18 @@ void SuperLattice<T,DESCRIPTOR>::setParameter(FieldD<T,DESCRIPTOR,PARAMETER> fie
 {
   if (!PARAMETER::template isValid<T,DESCRIPTOR,PARAMETER>(field)) {
     const std::string error = "Value of parameter " + fields::name<PARAMETER>() + " is invalid";
+#ifdef PARALLEL_MODE_MPI
+    if constexpr (requires { PARAMETER::isCumulantParameter; }) {
+      if (PARAMETER::isCumulantParameter && singleton::mpi().getSize()>1) {
+        std::cerr<<"[CumulantParameter rank="<<singleton::mpi().getRank()
+                 <<"] FATAL: "<<error<<std::endl;
+        singleton::exit(2);
+      }
+    }
+#endif
+    for (int iC=0; iC<this->getLoadBalancer().size(); ++iC) {
+      _block[iC]->handleParameterValidationError(std::invalid_argument(error));
+    }
     throw std::invalid_argument(error);
   }
   for (int iC=0; iC < this->getLoadBalancer().size(); ++iC) {
@@ -1134,6 +1155,7 @@ void SuperLattice<T,DESCRIPTOR>::collide()
   }
 
   // Optional pre processing stage
+  validateParameters();
   executePostProcessors(PreCollide());
 
   // Execute custom tasks (arbitrary callables)

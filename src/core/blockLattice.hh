@@ -72,6 +72,7 @@ BlockLattice<T,DESCRIPTOR>::~BlockLattice()
 template<concepts::BaseType T, concepts::LatticeDescriptor DESCRIPTOR>
 void BlockLattice<T,DESCRIPTOR>::initialize()
 {
+  validateParameters();
   addPostProcessor(typeid(stage::Statistics),
                    meta::id<StatisticsPostProcessor>());
 
@@ -322,7 +323,8 @@ void BlockLattice<T,DESCRIPTOR>::defineDynamics(BlockIndicatorF<T,DESCRIPTOR::d>
 
 template<typename T, typename DESCRIPTOR, Platform PLATFORM>
 void ConcreteBlockLattice<T,DESCRIPTOR,PLATFORM>::collide()
-{
+try {
+  this->validateParameters();
   // GPU platforms (SYCL/HIP/CUDA) always use Individual dispatch and no custom
   // collision operator, exactly as before. Only the CPU path is restored to the
   // dominant-fused dispatch (and custom collision operator) used on master.
@@ -335,6 +337,9 @@ void ConcreteBlockLattice<T,DESCRIPTOR,PLATFORM>::collide()
   } else {
     _dynamicsMap.collide(CollisionDispatchStrategy::Individual);
   }
+} catch (const std::exception& error) {
+  this->handleParameterValidationError(error);
+  throw;
 }
 
 template<typename T, typename DESCRIPTOR, Platform PLATFORM>
