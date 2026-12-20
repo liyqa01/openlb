@@ -31,6 +31,7 @@
  * Direct Numerical Simulations (DNS) and Large Eddy Simulations (LES).
  *
  * This example shows the usage and the effects of different subgrid scale turbulence models.
+ * The collision scheme is selected at compile time, see CollisionModel below.
  * The molecular dissipation rate, the eddy dissipation rate and
  * the effective dissipation rate are calculated and plotted over the simulation time.
  * This results can be compared with a published DNS solution, e.g.
@@ -46,19 +47,87 @@ using namespace olb::descriptors;
 using namespace olb::graphics;
 
 // === Step 1: Declarations ===
-using MyCase = Case<
-  NavierStokes, Lattice<FLOATING_POINT_TYPE, descriptors::D3Q19<>>
->;
 
-// Choose turbulence model or collision scheme
-//#define RLB
-#define _SMAGORINSKY
-//#define WALE
-//#define ConsistentStrainSmagorinsky
-//#define ShearSmagorinsky
-//#define Krause
-//#define DNS
-//#define KBC
+/// Collision schemes and turbulence models that can be run by this example
+enum class CollisionModel {
+  Smagorinsky,                  ///< BGK with Smagorinsky model
+  ShearSmagorinsky,             ///< BGK with shear-improved Smagorinsky model
+  ConsistentStrainSmagorinsky,  ///< BGK with consistent strain Smagorinsky model
+  Krause,                       ///< BGK with Krause's LES model
+  WALE,                         ///< BGK with WALE model
+  BGK,                          ///< BGK without turbulence model (DNS)
+  RLB,                          ///< Regularized LB without turbulence model
+  KBC,                          ///< KBC without turbulence model
+  MRT,                          ///< MRT without turbulence model
+  SmagorinskyMRT,               ///< MRT with Smagorinsky model
+  CUM                           ///< Cumulant without turbulence model
+};
+
+/// Choose the collision model by changing the default below or by passing
+/// e.g. -DCOLLISION_MODEL=WALE to the compiler
+#ifndef COLLISION_MODEL
+#define COLLISION_MODEL Smagorinsky
+#endif
+#if defined(_SMAGORINSKY) || defined(RLB) || defined(WALE) || defined(ConsistentStrainSmagorinsky) \
+ || defined(ShearSmagorinsky) || defined(Krause) || defined(DNS) || defined(KBC)
+#error "The model switches of this example were replaced by COLLISION_MODEL, e.g. -DCOLLISION_MODEL=WALE"
+#endif
+constexpr CollisionModel collisionModel = CollisionModel::COLLISION_MODEL;
+
+/// Descriptor and dynamics of a collision model
+/**
+ * \tparam DESCRIPTOR_        Descriptor required by the dynamics
+ * \tparam DYNAMICS_          Dynamics used in the bulk of the domain
+ * \tparam VELOCITY_GRADIENT  Dynamics reads the velocity gradient from VELO_GRAD
+ **/
+template <typename DESCRIPTOR_,
+          template <typename...> typename DYNAMICS_,
+          bool VELOCITY_GRADIENT = false>
+struct ModelConfig {
+  using descriptor_t = DESCRIPTOR_;
+  template <typename T, typename DESCRIPTOR>
+  using dynamics_t = DYNAMICS_<T,DESCRIPTOR>;
+  static constexpr bool velocityGradient = VELOCITY_GRADIENT;
+};
+
+template <CollisionModel MODEL>
+struct ModelTraits;
+
+template <> struct ModelTraits<CollisionModel::Smagorinsky>
+  : ModelConfig<descriptors::D3Q19<>, SmagorinskyBGKdynamics> { };
+template <> struct ModelTraits<CollisionModel::ShearSmagorinsky>
+  : ModelConfig<descriptors::D3Q19<>, ShearSmagorinskyBGKdynamics> { };
+template <> struct ModelTraits<CollisionModel::ConsistentStrainSmagorinsky>
+  : ModelConfig<descriptors::D3Q19<>, ConStrainSmagorinskyBGKdynamics> { };
+template <> struct ModelTraits<CollisionModel::Krause>
+  : ModelConfig<descriptors::D3Q19<>, KrauseBGKdynamics> { };
+template <> struct ModelTraits<CollisionModel::WALE>
+  : ModelConfig<descriptors::D3Q19<>, WALEBGKdynamics, true> { };
+template <> struct ModelTraits<CollisionModel::BGK>
+  : ModelConfig<descriptors::D3Q19<>, BGKdynamics> { };
+template <> struct ModelTraits<CollisionModel::RLB>
+  : ModelConfig<descriptors::D3Q19<>, RLBdynamics> { };
+template <> struct ModelTraits<CollisionModel::KBC>
+  : ModelConfig<descriptors::D3Q19<>, KBCdynamics> { };
+template <> struct ModelTraits<CollisionModel::MRT>
+  : ModelConfig<descriptors::D3Q19<descriptors::tag::MRT>, MRTdynamics> { };
+template <> struct ModelTraits<CollisionModel::SmagorinskyMRT>
+  : ModelConfig<descriptors::D3Q19<descriptors::tag::MRT>, SmagorinskyMRTdynamics> { };
+template <> struct ModelTraits<CollisionModel::CUM>
+  : ModelConfig<descriptors::D3Q27<descriptors::tag::CUM>, CUMdynamics> { };
+
+using Model = ModelTraits<collisionModel>;
+
+template <typename T, typename DESCRIPTOR>
+using BulkDynamics = Model::dynamics_t<T,DESCRIPTOR>;
+
+/// True if the dynamics applies a Smagorinsky-type constant (LES models)
+template <typename DYNAMICS>
+constexpr bool hasSmagorinskyConstant = DYNAMICS::parameters::template contains<collision::LES::SMAGORINSKY>();
+
+using MyCase = Case<
+  NavierStokes, Lattice<FLOATING_POINT_TYPE, Model::descriptor_t>
+>;
 
 #define finiteDiff //for N<256
 
@@ -125,24 +194,6 @@ void prepareLattice(MyCase& myCase) {
   auto& parameters = myCase.getParameters();
  auto& lattice = myCase.getLattice(NavierStokes{});
 
- #if defined(RLB)
-using BulkDynamics = RLBdynamics<T,DESCRIPTOR>;
-#elif defined(DNS)
-using BulkDynamics = BGKdynamics<T,DESCRIPTOR>;
-#elif defined(WALE)
-using BulkDynamics = WALEBGKdynamics<T,DESCRIPTOR>;
-#elif defined(ShearSmagorinsky)
-using BulkDynamics = ShearSmagorinskyBGKdynamics<T,DESCRIPTOR>;
-#elif defined(Krause)
-using BulkDynamics = KrauseBGKdynamics<T,DESCRIPTOR>;
-#elif defined(ConsistentStrainSmagorinsky)
-using BulkDynamics = ConStrainSmagorinskyBGKdynamics<T,DESCRIPTOR>;
-#elif defined(KBC)
-using BulkDynamics = KBCdynamics<T, DESCRIPTOR>;
-#else
-using BulkDynamics = SmagorinskyBGKdynamics<T,DESCRIPTOR>;
-#endif
-
   const T N = parameters.get<parameters::RESOLUTION>();
   const T Re = parameters.get<parameters::REYNOLDS>();
   const T smagoConst = parameters.get<parameters::SMAGORINSKY>();
@@ -159,11 +210,11 @@ using BulkDynamics = SmagorinskyBGKdynamics<T,DESCRIPTOR>;
   lattice.getUnitConverter().print();
   lattice.getUnitConverter().write("tgv3d");
 
-  dynamics::set<BulkDynamics>(lattice, myCase.getGeometry(), 1);
+  dynamics::set<BulkDynamics<T,DESCRIPTOR>>(lattice, myCase.getGeometry(), 1);
 
-  #if !defined(RLB) && !defined(DNS) && !defined(KBC)
-  lattice.setParameter<collision::LES::SMAGORINSKY>(smagoConst);
-  #endif
+  if constexpr (hasSmagorinskyConstant<BulkDynamics<T,DESCRIPTOR>>) {
+    lattice.setParameter<collision::LES::SMAGORINSKY>(smagoConst);
+  }
 
   lattice.setParameter<descriptors::OMEGA>(lattice.getUnitConverter().getLatticeRelaxationFrequency());
 }
@@ -316,6 +367,44 @@ void getResults(MyCase& myCase,
 
 }
 
+/// Volume averaged effective dissipation rate, i.e. including the eddy viscosity
+/// of the model. Without such a model this is the molecular dissipation rate.
+template <typename DYNAMICS, typename T, typename DESCRIPTOR>
+T computeEffectiveDissipation(SuperGeometry<T,3>& geometry,
+                              SuperLattice<T,DESCRIPTOR>& lattice,
+                              T smagoConst, T volume, std::size_t iT,
+                              T molecularDissipation)
+{
+  if constexpr (hasSmagorinskyConstant<DYNAMICS>) {
+    ParametersOfOperatorD<T,DESCRIPTOR,DYNAMICS> dynamicsParams{};
+    dynamicsParams.template set<descriptors::OMEGA>(lattice.getUnitConverter().getLatticeRelaxationFrequency());
+    if constexpr (DYNAMICS::parameters::template contains<descriptors::LATTICE_TIME>()) {
+      dynamicsParams.template set<descriptors::LATTICE_TIME>(iT);
+    }
+    dynamicsParams.template set<collision::LES::SMAGORINSKY>(smagoConst);
+    auto effectiveOmega = [&](Cell<T,DESCRIPTOR>& cell) -> double {
+      return typename DYNAMICS::CollisionO().computeEffectiveOmega(cell, dynamicsParams);
+    };
+#if defined (finiteDiff)
+    std::list<int> matNumber;
+    matNumber.push_back(1);
+    SuperLatticePhysEffectiveDissipationFD3D<T, DESCRIPTOR> effectiveDiss(
+      geometry, lattice, matNumber, lattice.getUnitConverter(), effectiveOmega);
+#else
+    SuperLatticePhysEffectiveDissipation3D<T, DESCRIPTOR> effectiveDiss(
+      lattice, lattice.getUnitConverter(), smagoConst, effectiveOmega);
+#endif
+    SuperIntegral3D<T> integralEffectiveDiss(effectiveDiss, geometry, 1);
+    int input[3];
+    T output[1];
+    integralEffectiveDiss(output, input);
+    return output[0] / volume;
+  }
+  else {
+    return molecularDissipation;
+  }
+}
+
 void computeDissipation(MyCase& myCase,
                         util::Timer<MyCase::value_t>& timer,
                         std::size_t iT)
@@ -328,28 +417,9 @@ void computeDissipation(MyCase& myCase,
   auto& geometry = myCase.getGeometry();
   auto& converter = lattice.getUnitConverter();
 
- #if defined(RLB)
-using BulkDynamics = RLBdynamics<T,DESCRIPTOR>;
-#elif defined(DNS)
-using BulkDynamics = BGKdynamics<T,DESCRIPTOR>;
-#elif defined(WALE)
-using BulkDynamics = WALEBGKdynamics<T,DESCRIPTOR>;
-#elif defined(ShearSmagorinsky)
-using BulkDynamics = ShearSmagorinskyBGKdynamics<T,DESCRIPTOR>;
-#elif defined(Krause)
-using BulkDynamics = KrauseBGKdynamics<T,DESCRIPTOR>;
-#elif defined(ConsistentStrainSmagorinsky)
-using BulkDynamics = ConStrainSmagorinskyBGKdynamics<T,DESCRIPTOR>;
-#elif defined(KBC)
-using BulkDynamics = KBCdynamics<T, DESCRIPTOR>;
-#else
-using BulkDynamics = SmagorinskyBGKdynamics<T,DESCRIPTOR>;
-#endif
-
   const T maxPhysT = parameters.get<parameters::PHYS_MAX_T>();
   const T smagoConst = parameters.get<parameters::SMAGORINSKY>();
   const std::size_t iTvtk = converter.getLatticeTime(maxPhysT/40.);
-  T omega = lattice.getUnitConverter().getLatticeRelaxationFrequency();
   const T volume = parameters.get<parameters::VOLUME>();
 
   static Gnuplot<T> gplot("Turbulence_Dissipation_Rate");
@@ -370,47 +440,19 @@ using BulkDynamics = SmagorinskyBGKdynamics<T,DESCRIPTOR>;
     int input[3];
     T output[1];
 
-    ParametersOfOperatorD<T,DESCRIPTOR,BulkDynamics> bulkDynamicsParams{};
-    bulkDynamicsParams.set<descriptors::OMEGA>(omega);
-    if constexpr (BulkDynamics::parameters::contains<descriptors::LATTICE_TIME>()) {
-      bulkDynamicsParams.set<descriptors::LATTICE_TIME>(iT);
-    }
-
 #if defined (finiteDiff)
     std::list<int> matNumber;
     matNumber.push_back(1);
     SuperLatticePhysDissipationFD3D<T, DESCRIPTOR> diss(geometry, lattice, matNumber, lattice.getUnitConverter());
-#if !defined (DNS) && !defined(KBC) && !defined(RLB) && !defined(K_EPSILON)
-    bulkDynamicsParams.set<collision::LES::SMAGORINSKY>(smagoConst);
-    SuperLatticePhysEffectiveDissipationFD3D<T, DESCRIPTOR> effectiveDiss(
-      geometry, lattice, matNumber, lattice.getUnitConverter(),
-      [&](Cell<T,DESCRIPTOR>& cell) -> double {
-        return BulkDynamics::CollisionO().computeEffectiveOmega(cell, bulkDynamicsParams);
-      });
-#endif
 #else
     SuperLatticePhysDissipation3D<T, DESCRIPTOR> diss(lattice, lattice.getUnitConverter());
-#if !defined (DNS) && !defined(KBC) && !defined(RLB) && !defined(K_EPSILON)
-    bulkDynamicsParams.set<collision::LES::SMAGORINSKY>(smagoConst);
-    SuperLatticePhysEffectiveDissipation3D<T, DESCRIPTOR> effectiveDiss(
-      lattice, lattice.getUnitConverter(), smagoConst,
-      [&](Cell<T,DESCRIPTOR>& cell) -> double {
-        return BulkDynamics::CollisionO().computeEffectiveOmega(cell, bulkDynamicsParams);
-      });
-#endif
 #endif
     SuperIntegral3D<T> integralDiss(diss, geometry, 1);
     integralDiss(output, input);
     T diss_mol = output[0];
     diss_mol /= volume;
-    T diss_eff = diss_mol;
-
-#if !defined (DNS) && !defined(KBC) && !defined(RLB)
-    SuperIntegral3D<T> integralEffectiveDiss(effectiveDiss, geometry, 1);
-    integralEffectiveDiss(output, input);
-    diss_eff = output[0];
-    diss_eff /= volume;
-#endif
+    const T diss_eff = computeEffectiveDissipation<BulkDynamics<T,DESCRIPTOR>>(
+      geometry, lattice, smagoConst, volume, iT, diss_mol);
 
     T diss_eddy = diss_eff - diss_mol;
     if (plotDNS==true) {
@@ -440,21 +482,19 @@ void simulate(MyCase& myCase) {
   util::Timer<T> timer(iTmax, myCase.getGeometry().getStatistics().getNvoxel());
   timer.start();
 
-#if defined(WALE)
   auto& geometry = myCase.getGeometry();
   std::list<int> mat;
   mat.push_back(1);
-  std::unique_ptr<SuperLatticeF3D<T, DESCRIPTOR>> functor(new SuperLatticeVelocityGradientFD3D<T, DESCRIPTOR>(geometry, lattice, mat));
-#endif
+  std::unique_ptr<SuperLatticeF3D<T, DESCRIPTOR>> velocityGradient;
+  if constexpr (Model::velocityGradient) {
+    velocityGradient.reset(new SuperLatticeVelocityGradientFD3D<T, DESCRIPTOR>(geometry, lattice, mat));
+  }
 
   for (std::size_t iT=0; iT < iTmax; ++iT) {
     lattice.setParameter<descriptors::LATTICE_TIME>(iT);
-#if defined(WALE)
-    fields::set<descriptors::VELO_GRAD>( lattice, geometry.getMaterialIndicator(1), *functor );
-#endif
-#if defined(ShearSmagorinsky)
-    lattice.setParameter<descriptors::LATTICE_TIME>(iT);
-#endif
+    if constexpr (Model::velocityGradient) {
+      fields::set<descriptors::VELO_GRAD>( lattice, geometry.getMaterialIndicator(1), *velocityGradient );
+    }
     /// === Step 8.1: Update the Boundary Values and Fields at Times ===
     setTemporalValues(myCase, iT);
 
