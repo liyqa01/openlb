@@ -27,6 +27,7 @@
 
 #include "collision.h"
 #include "collisionModifiers.h"
+#include <limits>
 
 namespace olb {
 
@@ -426,19 +427,43 @@ struct WaleEffectiveOmega {
   using MomentaF = typename MOMENTA::template type<DESCRIPTOR>;
   using CollisionO = typename COLLISION::template type<DESCRIPTOR, MOMENTA, EQUILIBRIUM>;
 
-  template <concepts::Cell CELL, concepts::Parameters PARAMETERS, typename V=typename CELL::value_t>
-  V computeEffectiveOmega(CELL& cell, PARAMETERS& parameters) any_platform {
-    // V piNeqNormSqr { };
-    // MomentaF().computePiNeqNormSqr(cell, piNeqNormSqr);
-    const V omega = parameters.template get<descriptors::OMEGA>();
-    const V smagorinsky = parameters.template get<collision::LES::SMAGORINSKY>();
-    const auto velocityGradient = cell.template getField<descriptors::VELO_GRAD>();
-    V preFactor = smagorinsky*smagorinsky;
-    // velocity gradient tensor
+  // Use the existing scalar collision fallback on CPU_SIMD blocks.
+  static constexpr bool is_vectorizable = false;
+
+  /// Nicoud and Ducros (1999), Eqs. (10), (13); Delta is one lattice cell.
+  /// The LES::SMAGORINSKY parameter supplies Cw for this model.
+  template <typename GRADIENT, typename V>
+  static V computeTurbulentViscosity(const GRADIENT& velocityGradient, V cw) any_platform {
+    // Keep these checks in the method: Dynamics concepts use a 2D placeholder.
+    static_assert(DESCRIPTOR::d == 3, "WALE requires a three-dimensional descriptor");
+    const V largest = std::numeric_limits<V>::max();
+    const V invalid = std::numeric_limits<V>::quiet_NaN();
+    if (!(cw >= V{0} && cw <= largest)) {
+      return invalid;
+    }
+    // Homogeneity permits evaluating the invariants at a unit gradient scale.
+    // This avoids a fixed denominator epsilon and uniform-scale range loss.
+    V scale{};
     V g[3][3];
     for (unsigned i=0; i < 3; i++) {
       for (unsigned j=0; j < 3; j++) {
-        g[i][j] = velocityGradient[i*3 + j];
+        const V value = velocityGradient[i*3 + j];
+        if (!(value >= -largest && value <= largest)) {
+          return invalid;
+        }
+        g[i][j] = value;
+        const V magnitude = util::fabs(value);
+        if (magnitude > scale) {
+          scale = magnitude;
+        }
+      }
+    }
+    if (scale == V{0} || cw == V{0}) {
+      return V{0};
+    }
+    for (unsigned i=0; i < 3; i++) {
+      for (unsigned j=0; j < 3; j++) {
+        g[i][j] /= scale;
       }
     }
     // strain rate tensor
@@ -464,8 +489,9 @@ struct WaleEffectiveOmega {
     }
     V trace{};
     for (unsigned i = 0; i < 3; i++) {
-      trace += V{1}/V{3} * g[i][i] * g[i][i];
+      trace += G[i][i];
     }
+    trace /= V{3};
     for (unsigned i = 0; i < 3; i++) {
       G[i][i] -= trace;
     }
@@ -473,25 +499,36 @@ struct WaleEffectiveOmega {
     V G_ip{};
     for (unsigned i = 0; i < 3; i++) {
       for (unsigned j = 0; j < 3; j++) {
-        G_ip = G[i][j] * G[i][j];
+        G_ip += G[i][j] * G[i][j];
       }
     }
     // inner product of the strain rate
     V s_ip{};
     for (unsigned i = 0; i < 3; i++) {
       for (unsigned j = 0; j < 3; j++) {
-        s_ip = s[i][j] * s[i][j];
+        s_ip += s[i][j] * s[i][j];
       }
     }
-    // Turbulent relaxation time
-    V tauTurb = V{3} * preFactor * (util::pow(G_ip,1.5) / (util::pow(s_ip,2.5) + util::pow(G_ip,1.25) + 1e-12));
-    // if ((util::pow(s_ip,2.5) + util::pow(G_ip,1.25)) == 0) {
-    //   tauTurb = 0;
-    // }
-    // Physical turbulent viscosity must be equal or higher that zero
-    if (tauTurb < 0) {
-      tauTurb = 0;
+    if (G_ip == V{0}) {
+      return V{0};
     }
+    const V rootG = util::sqrt(G_ip);
+    const V frequency = G_ip * rootG
+      / (s_ip*s_ip*util::sqrt(s_ip) + G_ip*util::sqrt(rootG));
+    return (cw*cw*frequency) * scale;
+  }
+
+  template <concepts::Cell CELL, concepts::Parameters PARAMETERS, typename V=typename CELL::value_t>
+  V computeEffectiveOmega(CELL& cell, PARAMETERS& parameters) any_platform {
+    const V omega = parameters.template get<descriptors::OMEGA>();
+    const V cw = parameters.template get<collision::LES::SMAGORINSKY>();
+    // Field discovery evaluates collisions with zero-initialized parameters.
+    const auto velocityGradient = cell.template getField<descriptors::VELO_GRAD>();
+    if (!(omega > V{0} && omega <= std::numeric_limits<V>::max())) {
+      return std::numeric_limits<V>::quiet_NaN();
+    }
+    const V nuTurb = computeTurbulentViscosity(velocityGradient, cw);
+    const V tauTurb = descriptors::invCs2<V,DESCRIPTOR>() * nuTurb;
     /// Molecular relaxation time
     V tauMol = V{1} / omega;
     /// Effective relaxation time
